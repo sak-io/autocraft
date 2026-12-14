@@ -23,6 +23,7 @@ Start with the group that matches what you want to do.
 | Change roles, teams, rules; extend the framework | [Customizing](reference/customizing.md) |
 | The stages a project goes through | [Lifecycle](reference/lifecycle.md) |
 | How autocraft maps to Anthropic's AI-native SDLC playbook, tool-neutral vs tool-specific, and how to measure it | [AI-native SDLC](reference/ai-native-sdlc.md) |
+| How autocraft relates to the software factory pattern (open-software-factory, Open Factory Spec) and the plan to align | [Software factory](reference/software-factory.md) |
 | Why a team, and how to run it in any tool | [Orchestration patterns](reference/orchestration-patterns.md) |
 | Spend fewer tokens; the task board | [Lean orchestration](reference/lean-orchestration.md) |
 | Two real builds compared | [Lean vs thorough](reference/lean-vs-thorough.md) |
