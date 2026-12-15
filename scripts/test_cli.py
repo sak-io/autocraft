@@ -1215,5 +1215,109 @@ class BlueprintTests(TempCase):
         self.assertTrue(any("blueprint.yaml" in x and "line 2" in x for x in probs), d.out)
 
 
+class DocsCheckTests(TempCase):
+    """scripts/check_docs.py: documentation is part of every change (CONTRIBUTING.md)."""
+    CHECK = ROOT / "scripts" / "check_docs.py"
+
+    def mod(self):
+        return runpy.run_path(str(self.CHECK), run_name="check_docs_test")
+
+    def tree(self):
+        """a throw-away copy of the parts of the repo the consistency check reads"""
+        def skip(d, names):
+            out = {n for n in names if n in (".git", "node_modules", "__pycache__")}
+            if Path(d) == ROOT:
+                out |= {n for n in names if n in (".autocraft", ".claude", "work")}
+            if Path(d) == ROOT / "docs":
+                out |= {n for n in names if n in ("architecture", "adr", "specs")}  # installs generate these
+            return out
+        dst = self.tmp / "repo"
+        shutil.copytree(ROOT, dst, ignore=skip)
+        return dst
+
+    def test_this_repository_passes(self):
+        self.assertEqual(self.mod()["check_consistency"](ROOT), [])
+
+    def test_a_command_missing_from_the_readme_is_reported(self):
+        t = self.tree()
+        r = (t / "README.md").read_text()
+        (t / "README.md").write_text("\n".join(l for l in r.splitlines() if "blueprint" not in l))
+        self.assertTrue(any("README.md" in p and "blueprint" in p for p in self.mod()["check_consistency"](t)))
+
+    def test_a_command_missing_from_the_docstring_is_reported(self):
+        t = self.tree()
+        c = (t / "bin" / "autocraft").read_text().replace("    autocraft blueprint init|check [DIR] opt in to a checkable description of the workflow (.autocraft/blueprint.yaml)\n", "")
+        (t / "bin" / "autocraft").write_text(c)
+        self.assertTrue(any("docstring" in p and "blueprint" in p for p in self.mod()["check_consistency"](t)))
+
+    def test_an_unlinked_doc_and_a_broken_link_are_reported(self):
+        t = self.tree()
+        (t / "docs" / "reference" / "orphan.md").write_text("# Orphan\n")
+        (t / "docs" / "reference" / "lifecycle.md").write_text((t / "docs" / "reference" / "lifecycle.md").read_text() + "\n[gone](nope.md)\n")
+        out = "\n".join(self.mod()["check_consistency"](t))
+        self.assertIn("orphan.md: not linked from any other doc", out)
+        self.assertIn("lifecycle.md: broken link (nope.md)", out)
+
+    def test_links_inside_code_fences_are_ignored(self):
+        t = self.tree()
+        (t / "docs" / "reference" / "lifecycle.md").write_text((t / "docs" / "reference" / "lifecycle.md").read_text() + "\n```\n[example](not-a-file.md)\n```\n")
+        self.assertEqual(self.mod()["check_consistency"](t), [])
+
+    def test_stale_counts_in_the_readme_are_reported(self):
+        t = self.tree()
+        r = (t / "README.md").read_text()
+        self.assertRegex(r, r"\d+ archetypes")
+        (t / "README.md").write_text(re.sub(r"(\d+) archetypes", "99 archetypes", r, count=1))
+        self.assertTrue(any("says 99 archetypes" in p for p in self.mod()["check_consistency"](t)))
+
+    def change_repo(self, *files):
+        repo = new_repo(self.tmp / "g")
+        write(repo, "README.md", "# x\n")
+        write(repo, "bin/tool", "v1\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "base")
+        git(repo, "switch", "-q", "-c", "work")
+        for f in files:
+            write(repo, f, "changed\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "change")
+        return repo
+
+    def test_a_framework_change_without_docs_fails(self):
+        repo = self.change_repo("bin/tool")
+        out = self.mod()["check_changed"](repo, "main")
+        self.assertEqual(len(out), 1)
+        self.assertIn("no documentation did", out[0])
+
+    def test_a_framework_change_with_docs_passes(self):
+        for docs in ("README.md", "docs/reference/x.md", "CONTRIBUTING.md"):
+            with self.subTest(docs=docs):
+                shutil.rmtree(self.tmp / "g", ignore_errors=True)
+                repo = self.change_repo("bin/tool", docs)
+                self.assertEqual(self.mod()["check_changed"](repo, "main"), [])
+
+    def test_na_label_and_non_framework_changes_pass(self):
+        repo = self.change_repo("bin/tool")
+        self.assertEqual(self.mod()["check_changed"](repo, "main", na=True), [])
+        shutil.rmtree(self.tmp / "g")
+        repo = self.change_repo("examples/app/code.py")  # examples are not framework files
+        self.assertEqual(self.mod()["check_changed"](repo, "main"), [])
+
+    def test_the_pr_description_needs_a_docs_impact_section(self):
+        repo = self.change_repo("bin/tool", "README.md")
+        chk = self.mod()["check_changed"]
+        self.assertTrue(any("Docs impact" in p for p in chk(repo, "main", body="## Summary\nstuff\n")))
+        self.assertEqual(chk(repo, "main", body="## Summary\nx\n\n## Docs impact\n- README: updated\n"), [])
+
+    def test_the_rule_is_in_the_protocol_the_roles_and_the_templates(self):
+        read = lambda *p: (ROOT.joinpath(*p)).read_text()
+        self.assertIn("docs updated by default", read("docs", "protocol.md"))
+        for role in ("developer", "pr-reviewer"):
+            self.assertIn("Docs impact" if role == "developer" else "Docs", read("roles", role + ".md"))
+        self.assertIn("## Docs impact", read("templates", "github", "pull_request_template.md"))
+        self.assertIn("## Docs impact", read(".github", "pull_request_template.md"))
+        self.assertIn("documentation is part of every change", read("CONTRIBUTING.md").lower())
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

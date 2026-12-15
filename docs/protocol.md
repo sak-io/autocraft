@@ -78,7 +78,7 @@ Agents never go below "human merges", at any level.
 
 ## 7. Definitions
 **Definition of Ready (task):** clear acceptance criteria · dependencies merged · test expectations stated · small enough for one PR.
-**Definition of Done (PR):** acceptance criteria met · unit + integration tests added and passing · CI green on latest commit · reviewer `VERDICT: APPROVED` · pre-release check passed · docs/changelog updated · human merged.
+**Definition of Done (PR):** acceptance criteria met · unit + integration tests added and passing · CI green on latest commit · reviewer `VERDICT: APPROVED` · pre-release check passed · **docs updated by default** (user, product, tech and architecture docs, plus examples and the README where they apply; or an explicit `Docs impact: none: <reason>` in the PR) · changelog updated · human merged.
 
 ## 8. Parallelism
 Run multiple developers only on independent tasks (see `Depends on` in the work breakdown) touching different files, each in its own branch/worktree. Cap: `max_parallel_developers`.

@@ -153,6 +153,9 @@ for h in "## 1. What is in the diff" "## 2. The system on one page" "## 3. Prope
 [[ -f "$tmp/p/.autocraft/templates/review/review-guide.md" && -f "$tmp/p/.autocraft/framework/templates/review/review-guide.md" ]] || err "review-guide template is not installed with the framework"
 [[ -f "$tmp/p/.claude/skills/review-guide/SKILL.md" ]] || err "review-guide workflow not exported to claude-code skills"
 
+# --- docs agree with the code and with each other (CONTRIBUTING.md: documentation is part of every change)
+python3 scripts/check_docs.py 2>&1 || err "docs check failed (see CONTRIBUTING.md)"
+
 # --- every team that builds ships the lean-build workflow (regression: it was advertised but installed by no team)
 for t in $(ls teams | sed 's/\.md$//'); do
   [[ "$t" == setup ]] && continue
