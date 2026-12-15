@@ -1058,5 +1058,162 @@ two
             self.assertEqual(status()["guide_path"], "docs/other.md")
 
 
+class BlueprintTests(TempCase):
+    """The opt-in workflow blueprint: a stdlib mini-YAML parser, `blueprint init/check` and the doctor rules."""
+    BP = ".autocraft/blueprint.yaml"
+
+    def project(self, team="starter"):
+        proj = new_repo(self.tmp)
+        cli(proj, "init", ".", "--tool", "claude-code", "--team", team, check=True)
+        return proj
+
+    def opted_in(self, team="starter"):
+        proj = self.project(team)
+        cli(proj, "blueprint", "init", ".", check=True)
+        return proj
+
+    def edit(self, proj, old, new):
+        p = proj / self.BP
+        t = p.read_text()
+        self.assertIn(old, t)
+        p.write_text(t.replace(old, new, 1))
+
+    def problems(self, proj):
+        d = cli(proj, "doctor", ".")
+        return d, [l for l in d.out.splitlines() if l.startswith("PROBLEM")]
+
+    def test_not_opted_in_means_no_change(self):
+        proj = self.project()
+        d = cli(proj, "doctor", ".")
+        self.assertEqual(d.returncode, 0)
+        self.assertNotIn("blueprint", d.out)
+        c = cli(proj, "blueprint", "check", ".")
+        self.assertEqual(c.returncode, 1)
+        self.assertIn("blueprint init", c.out + c.err)
+
+    def test_init_is_opt_in_and_never_overwrites(self):
+        proj = self.opted_in()
+        self.assertTrue((proj / self.BP).exists())
+        (proj / self.BP).write_text((proj / self.BP).read_text() + "# mine\n")
+        again = cli(proj, "blueprint", "init", ".")
+        self.assertEqual(again.returncode, 0)
+        self.assertIn("already exists", again.out)
+        self.assertIn("# mine", (proj / self.BP).read_text())
+
+    def test_blueprint_is_user_owned_not_generated(self):
+        proj = self.opted_in()
+        git(proj, "add", "-A")
+        before = (proj / self.BP).read_text()
+        for _ in range(2):  # sync twice: idempotent, and it never touches the file
+            cli(proj, "sync", ".", check=True)
+        self.assertEqual((proj / self.BP).read_text(), before)
+        self.assertNotIn("blueprint.yaml", json.loads((proj / ".autocraft" / "manifest.json").read_text()))
+        ga = (proj / ".gitattributes").read_text() if (proj / ".gitattributes").exists() else ""
+        self.assertNotIn("blueprint.yaml", ga)
+
+    def test_default_blueprint_passes_for_lean_and_full_teams(self):
+        for team in ("starter", "web-product"):
+            with self.subTest(team=team):
+                shutil.rmtree(self.tmp, ignore_errors=True)
+                self.tmp.mkdir(parents=True)
+                proj = self.opted_in(team)
+                d, probs = self.problems(proj)
+                self.assertEqual(d.returncode, 0, d.out)
+                self.assertEqual(probs, [])
+                self.assertNotIn("nobody owns it", d.out)  # optional stages are skipped, not flagged
+                self.assertIn("blueprint: OK", cli(proj, "blueprint", "check", ".").out)
+
+    def test_release_must_be_human_only(self):
+        proj = self.opted_in()
+        self.edit(proj, "  release:\n    actor: human", "  release:\n    role: release-gatekeeper")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1)
+        self.assertTrue(any("release" in x and "actor: human" in x for x in probs), d.out)
+
+    def test_nothing_may_reach_the_end_without_the_human_release(self):
+        proj = self.opted_in()
+        self.edit(proj, "    next:\n      - { to: release }", "    next:\n      - { to: operate }")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1)
+        self.assertTrue(any("without passing the human release" in x for x in probs), d.out)
+
+    def test_review_rounds_can_tighten_but_not_loosen(self):
+        proj = self.opted_in()
+        self.edit(proj, "    review: { by: reviewer, max_rounds: config, on_exceed: needs-human }",
+                  "    review: { by: reviewer, max_rounds: 2, on_exceed: needs-human }")
+        self.assertEqual(self.problems(proj)[0].returncode, 0)  # config default is 3
+        self.edit(proj, "max_rounds: 2", "max_rounds: 9")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1)
+        self.assertTrue(any("more than max_review_rounds (3)" in x for x in probs), d.out)
+
+    def test_review_loops_must_escalate_to_a_human(self):
+        proj = self.opted_in()
+        self.edit(proj, "on_exceed: needs-human }\n    writes: [\".autocraft", "on_exceed: keep-going }\n    writes: [\".autocraft")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("on_exceed must be 'needs-human'" in x for x in probs), d.out)
+
+    def test_required_gates_cannot_be_dropped(self):
+        proj = self.opted_in()
+        self.edit(proj, "    gate: { human: { when: { autonomy_level: [1, 2] } } }\n", "")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1)
+        self.assertTrue(any("weakens it" in x and "architecture" in x for x in probs), d.out)
+
+    def test_extra_gates_are_allowed(self):
+        proj = self.opted_in()
+        self.edit(proj, "    exit: \"reviewer VERDICT", "    gate: { human: true }\n    exit: \"reviewer VERDICT")
+        self.assertEqual(self.problems(proj)[0].returncode, 0)
+
+    def test_structure_errors_are_reported(self):
+        proj = self.opted_in()
+        self.edit(proj, "      - { to: ux-design }", "      - { to: nowhere }")
+        self.edit(proj, "    role: ux-designer", "    role: wizard")
+        self.edit(proj, "    exit: \"every story maps to screens and states\"", "    colour: red\n    exit: \"every story maps to screens and states\"")
+        d, probs = self.problems(proj)
+        text = "\n".join(probs)
+        self.assertEqual(d.returncode, 1)
+        for want in ("unknown stage 'nowhere'", "unknown role 'wizard'", "unknown key 'colour'", "'ux-design': not reachable"):
+            self.assertIn(want, text)
+
+    def test_a_dead_end_stage_is_reported(self):
+        proj = self.opted_in()
+        self.edit(proj, "    next:\n      - { to: onboarding }\n", "")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("dead end" in x and "architecture" in x for x in probs), d.out)
+
+    def test_labels_are_cross_checked_against_the_hand_written_protocol(self):
+        proj = self.opted_in()
+        self.edit(proj, "agent:release-ready]", "agent:shipped]")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("'agent:shipped' is not in the protocol" in x for x in probs), d.out)
+        self.assertIn("agent:release-ready belong to no stage", d.out)  # drift the other way is a warning
+
+    def test_a_stage_nobody_owns_is_a_warning_not_a_failure(self):
+        proj = self.opted_in()
+        self.edit(proj, "    role: builder", "    role: release-gatekeeper")  # not in the lean team, and build is not optional
+        d = cli(proj, "doctor", ".")
+        self.assertEqual(d.returncode, 0, d.out)
+        self.assertIn("'release-gatekeeper' is not in your team", d.out)
+
+    def test_yaml_subset_parser_errors_name_the_line(self):
+        ns = runpy.run_path(CLI, run_name="autocraft_blueprint_test")
+        parse, err = ns["parse_mini_yaml"], ns["BlueprintError"]
+        ok = parse("a: 1\nb:\n  - { x: [1, 2], y: 'q: r' }  # c\n  - z\nc: true\n")
+        self.assertEqual(ok, {"a": 1, "b": [{"x": [1, 2], "y": "q: r"}, "z"], "c": True})
+        for bad, frag in (("a: 1\na: 2\n", "duplicate key"), ("a:\n\tb: 1\n", "tabs"), ("a: { x: 1\n", "missing '}'"),
+                          ("a: 'open\n", "unterminated"), ("just text\n", "line 1")):
+            with self.assertRaises(err) as cm:
+                parse(bad)
+            self.assertIn(frag, str(cm.exception))
+
+    def test_a_broken_file_is_a_problem_not_a_crash(self):
+        proj = self.opted_in()
+        (proj / self.BP).write_text("schema: autocraft-blueprint/v0\nstages: [oops\n")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1)
+        self.assertTrue(any("blueprint.yaml" in x and "line 2" in x for x in probs), d.out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

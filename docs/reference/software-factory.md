@@ -21,7 +21,7 @@ autocraft is the **team and protocol layer**: roles, workflows, written rules an
 | Human gates | Spec gate at `autonomy_level` 1, `needs-human` after `max_review_rounds`, production gate with `RELEASE_APPROVAL`, humans merge | Yes, and enforced by hooks in Claude Code, Cursor and Gemini CLI |
 | Foreman that routes work | The main session coordinates roles; a role cannot call another role | Partly. Routing is done by the session, not declared |
 | Workers / agents | The 22 role files in `roles/`, grouped into 10 teams | Yes |
-| Stages and transitions | Lifecycle and the PR label state machine ([protocol section 4](../protocol.md)) | No. Written as prose and a diagram, not data |
+| Stages and transitions | Lifecycle and the PR label state machine ([protocol section 4](../protocol.md)); an opt-in [blueprint](blueprint.md) describes the stages as data that `doctor` checks | Partly. The label chain stays hand-written |
 | Skills | Workflows and capabilities, exported as each tool's skills or commands | Yes |
 | Scorers and benchmarks | `templates/evals/` runner and an opt-in `agent-evals.yml` | Partly. Single format of our own |
 | Metrics and dashboard | `autocraft metrics` from git history | Partly. No per-stage view |
@@ -40,7 +40,7 @@ autocraft is the **team and protocol layer**: roles, workflows, written rules an
 Each step is useful on its own and none requires the next.
 
 1. **Position (this page).** Say plainly how autocraft relates to the pattern.
-2. **Workflow as data.** Describe stages, transitions and gates in a small neutral file (for example `.autocraft/blueprint.yaml`) that `autocraft doctor` validates, instead of only prose and labels. The protocol stays the policy; the file makes it checkable and exportable. Design the shape against OFS blueprints (stages, transitions as rules, gates as questions to a human) without copying its syntax.
+2. **Workflow as data (done, opt-in).** The [blueprint](blueprint.md) describes stages, transitions and gates in a small neutral file, `.autocraft/blueprint.yaml`, that `autocraft doctor` validates. The protocol stays the policy; the file makes it checkable and exportable. Its shape follows the ideas in OFS blueprints (stages, next-stage rules, gates as human checkpoints) without copying the syntax. The PR label chain stays hand-written and is cross-checked.
 3. **Evidence at the end of the chain.** Record what happened after release (deploy result, incident, rollback) as a committed artifact that links back to the intent, and report it in `autocraft metrics` per stage. This is the "production evidence" link that is thin today.
 4. **Optional export.** Add `autocraft export --format ofs` that turns roles into worker files, workflows into skills, the blueprint into `factory.yaml`, evals into benchmarks and scorers, and gates into gates. Do this only after OFS leaves v0.1 and the normative `SPEC.md` and JSON schemas have been read and pinned, and generate files the way guardrails are generated: written once, owned by the user, never overwritten by `sync`.
 5. **Runtime stays out of scope.** autocraft will not become a scheduler or sandbox service. If a conforming runtime exists, the export is how a team goes from autocraft to it.
