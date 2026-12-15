@@ -12,7 +12,11 @@ One tool-neutral definition of roles, teams, workflows, archetypes and capabilit
     autocraft add-tool|remove-tool ID    edit the tool list
     autocraft new-role ID                scaffold a custom role in .autocraft/custom/roles/
     autocraft github [DIR] --lang L      add CI, security scanning and GitHub templates
-    autocraft doctor [DIR]               check the setup
+    autocraft pointer [DIR]              write a small CLAUDE.md pointer so an AI session can kick the project off
+    autocraft board init|run [DIR]       agent-agnostic task board
+    autocraft doctor [DIR]               check the setup (and the workflow blueprint, if you opted in)
+    autocraft metrics [DIR]              intent-to-spec time, rework, merge stats and rule corrections, from git
+    autocraft blueprint init|check [DIR] opt in to a checkable description of the workflow (.autocraft/blueprint.yaml)
     autocraft review-map [DIR]           what is in this diff? product vs tests vs generated (no model tokens)
 
 Standard library only (Python 3.8+).
