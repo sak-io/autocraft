@@ -1215,6 +1215,84 @@ class BlueprintTests(TempCase):
         self.assertTrue(any("blueprint.yaml" in x and "line 2" in x for x in probs), d.out)
 
 
+    # --- found in review: rules that could be sidestepped, and malformed files that crashed doctor ---
+    def test_a_required_gated_stage_cannot_be_deleted(self):
+        proj = self.opted_in()
+        t = (proj / self.BP).read_text()
+        i, j = t.index("  spec:\n"), t.index("  ux-design:\n")
+        (proj / self.BP).write_text(t[:i] + t[j:])
+        self.edit(proj, "start: spec", "start: ux-design")
+        self.edit(proj, "then: spec", "then: ux-design")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("stage 'spec' is required" in x for x in probs), d.out)
+
+    def test_a_required_gated_stage_cannot_dodge_its_gate_by_renaming(self):
+        proj = self.opted_in()
+        self.edit(proj, "  architecture:\n    role: architect", "  design-review:\n    role: architect")
+        self.edit(proj, "to: architecture", "to: design-review")
+        self.edit(proj, "    gate: { human: { when: { autonomy_level: [1, 2] } } }\n", "")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("design-review" in x and "weakens it" in x for x in probs), d.out)
+
+    def test_the_release_stage_cannot_be_optional_reviewed_or_the_start(self):
+        proj = self.opted_in()
+        self.edit(proj, "  release:\n    actor: human", "  release:\n    actor: human\n    optional: true")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("release" in x and "optional" in x and "not allowed" in x for x in probs), d.out)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.tmp.mkdir(parents=True)
+        proj = self.opted_in()
+        self.edit(proj, "start: spec", "start: release")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("start cannot be 'release'" in x for x in probs), d.out)
+
+    def test_malformed_shapes_are_findings_not_tracebacks(self):
+        for bad, frag in (("start: spec", "start: [a]"), ("labels: [agent:ready,", "labels: [{a: 1}, "),):
+            with self.subTest(bad=bad):
+                shutil.rmtree(self.tmp, ignore_errors=True)
+                self.tmp.mkdir(parents=True)
+                proj = self.opted_in()
+                self.edit(proj, bad, frag)
+                d = cli(proj, "doctor", ".")
+                self.assertNotIn("Traceback", d.out + d.err)
+                self.assertEqual(d.returncode, 1, d.out)
+        proj = self.opted_in()
+        (proj / self.BP).write_text("a: " + "[" * 3000 + "\n")
+        d = cli(proj, "doctor", ".")
+        self.assertNotIn("Traceback", d.out + d.err)
+        self.assertIn("deep", d.out)
+        (proj / self.BP).unlink()
+        (proj / self.BP).mkdir()
+        d = cli(proj, "doctor", ".")
+        self.assertNotIn("Traceback", d.out + d.err)
+
+    def test_boolean_gate_levels_are_rejected(self):
+        proj = self.opted_in()
+        self.edit(proj, "    gate: { human: { when: { autonomy_level: [1] } } }\n    next:\n      - { to: ux-design }", "    gate: { human: { when: { autonomy_level: [true] } } }\n    next:\n      - { to: ux-design }")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1, d.out)
+
+    def test_a_loop_with_no_way_to_release_is_reported(self):
+        proj = self.opted_in()
+        self.edit(proj, "    next:\n      - { to: pre-release }", "    next:\n      - { to: build }")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("'build'" in x and "cannot lead to the release stage" in x for x in probs), d.out)
+
+    def test_a_builder_stage_must_have_a_review(self):
+        proj = self.opted_in()
+        self.edit(proj, "    review: { by: reviewer, max_rounds: config, on_exceed: needs-human }\n    writes: [\".autocraft", "    writes: [\".autocraft")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("done by a builder needs a review" in x for x in probs), d.out)
+
+    def test_parser_hints_and_byte_order_marks(self):
+        ns = runpy.run_path(CLI, run_name="autocraft_blueprint_test2")
+        parse, err = ns["parse_mini_yaml"], ns["BlueprintError"]
+        self.assertEqual(parse("\ufeffa: 1\n"), {"a": 1})
+        with self.assertRaises(err) as cm:
+            parse("a:\n  - to: x\n")
+        self.assertIn("write it inline", str(cm.exception))
+
+
 class DocsCheckTests(TempCase):
     """scripts/check_docs.py: documentation is part of every change (CONTRIBUTING.md)."""
     CHECK = ROOT / "scripts" / "check_docs.py"
@@ -1309,11 +1387,43 @@ class DocsCheckTests(TempCase):
         self.assertTrue(any("Docs impact" in p for p in chk(repo, "main", body="## Summary\nstuff\n")))
         self.assertEqual(chk(repo, "main", body="## Summary\nx\n\n## Docs impact\n- README: updated\n"), [])
 
+    def test_tests_and_ci_scripts_are_not_gated(self):
+        repo = self.change_repo("scripts/test_cli.py")
+        self.assertEqual(self.mod()["check_changed"](repo, "main"), [])
+
+    def test_an_empty_docs_impact_section_fails(self):
+        chk = self.mod()["check_docs_impact"]
+        template = "## Docs impact\n<!-- say what changed -->\n- User docs:\n- Product docs (README):\n- Tech docs:\n\n## Risk\nlow\n"
+        self.assertEqual(len(chk(template)), 1)
+        self.assertEqual(chk(template.replace("- User docs:\n", "- User docs: none: no user-facing change\n")), [])
+        self.assertEqual(chk("## Docs impact\nnone: typo in a script comment\n"), [])
+        self.assertEqual(len(chk("```\n## Docs impact\n- README: x\n```\n")), 1)  # a heading inside a code fence is not a section
+
+    def test_link_parsing_handles_parentheses_encoding_and_angle_brackets(self):
+        t = self.tree()
+        (t / "docs" / "reference" / "my file (1).md").write_text("# x\n")
+        lc = t / "docs" / "reference" / "lifecycle.md"
+        lc.write_text(lc.read_text() + "\n[a](my%20file%20(1).md) [b](<my file (1).md>) [c](lifecycle.md?plain=1)\n")
+        self.assertEqual(self.mod()["check_consistency"](t), [])
+
+    def test_a_missing_readme_count_phrase_fails_instead_of_skipping(self):
+        t = self.tree()
+        r = (t / "README.md").read_text()
+        (t / "README.md").write_text(re.sub(r"\d+ archetypes", "many archetypes", r))
+        self.assertTrue(any("could not find the count" in p for p in self.mod()["check_consistency"](t)))
+
+    def test_the_readme_check_needs_a_table_row(self):
+        t = self.tree()
+        r = (t / "README.md").read_text()
+        (t / "README.md").write_text("\n".join(l if "blueprint" not in l else "Some prose about autocraft and the blueprint command." for l in r.splitlines()))
+        self.assertTrue(any("README.md" in p and "blueprint" in p for p in self.mod()["check_consistency"](t)))
+
     def test_the_rule_is_in_the_protocol_the_roles_and_the_templates(self):
         read = lambda *p: (ROOT.joinpath(*p)).read_text()
         self.assertIn("docs updated by default", read("docs", "protocol.md"))
-        for role in ("developer", "pr-reviewer"):
-            self.assertIn("Docs impact" if role == "developer" else "Docs", read("roles", role + ".md"))
+        self.assertIn("Docs are part of the change", read("roles", "developer.md"))
+        self.assertIn("missing or stale doc is `[MAJOR]`", read("roles", "pr-reviewer.md"))
+        self.assertIn("user, product, tech and architecture docs", read("roles", "technical-writer.md"))
         self.assertIn("## Docs impact", read("templates", "github", "pull_request_template.md"))
         self.assertIn("## Docs impact", read(".github", "pull_request_template.md"))
         self.assertIn("documentation is part of every change", read("CONTRIBUTING.md").lower())

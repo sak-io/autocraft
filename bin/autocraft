@@ -2267,6 +2267,8 @@ REVIEWER_ROLES = ("pr-reviewer", "qa-engineer")
 ROLE_ALIASES = {"builder": BUILDER_ROLES, "reviewer": REVIEWER_ROLES}
 # gates the protocol requires (docs/protocol.md section 6); a blueprint may add gates, never drop these
 BLUEPRINT_MIN_GATES = {"spec": (1,), "architecture": (1, 2), "onboarding": (1,)}
+ROLE_GATE = {"requirements-analyst": "spec", "architect": "architecture", "repo-onboarder": "onboarding"}  # a stage cannot dodge its gate by being renamed
+RELEASE_KEYS = {"actor", "exit", "next", "labels"}  # the human release stage takes nothing that could skip or delegate it
 BP_TOP_KEYS = {"schema", "name", "start", "stages"}
 BP_STAGE_KEYS = {"role", "actor", "optional", "reads", "writes", "exit", "gate", "review", "next", "labels", "on_anomaly", "end"}
 
@@ -2304,9 +2306,11 @@ def _mini_scalar(tok):
     return tok
 
 
-def _mini_flow(s, pos=0):
+def _mini_flow(s, pos=0, depth=0):
     """parse one inline value ({...}, [...] or a scalar) starting at pos -> (value, next_pos)"""
     n = len(s)
+    if depth > 20:
+        raise BlueprintError("nested more than 20 levels deep")
     while pos < n and s[pos] == " ":
         pos += 1
     if pos >= n:
@@ -2328,10 +2332,10 @@ def _mini_flow(s, pos=0):
                 m = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_.\-]*)\s*:\s*").match(s, pos)
                 if not m:
                     raise BlueprintError("expected 'key:' inside { }")
-                val, pos = _mini_flow(s, m.end())
+                val, pos = _mini_flow(s, m.end(), depth + 1)
                 items.append((m.group(1), val))
             else:
-                val, pos = _mini_flow(s, pos)
+                val, pos = _mini_flow(s, pos, depth + 1)
                 items.append(val)
             while pos < n and s[pos] == " ":
                 pos += 1
@@ -2372,6 +2376,7 @@ def parse_mini_yaml(text):
     """A deliberately small YAML subset for blueprints (stdlib only): comments, block mappings, `- ` lists, and inline { } / [ ] values.
     Anything else raises BlueprintError with the line number, rather than being guessed at."""
     rows = []
+    text = text.lstrip("\ufeff")
     for no, raw in enumerate(text.splitlines(), 1):
         line = _mini_comment(raw).rstrip()
         if not line.strip():
@@ -2390,6 +2395,8 @@ def parse_mini_yaml(text):
                 body = rows[i][1][1:].strip()
                 if not body:
                     raise BlueprintError(f"line {rows[i][2]}: an empty list item")
+                if re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*:(\s|$)", body):
+                    raise BlueprintError(f"line {rows[i][2]}: a list item cannot be a block mapping; write it inline, like {{ to: stage }}")
                 out.append(_mini_value(body, rows[i][2]))
                 i += 1
             return out, i
@@ -2435,13 +2442,14 @@ def lint_blueprint(bp, cfg, roster_ids, known_roles, protocol_labels):
     if not isinstance(stages, dict) or not stages:
         return problems + ["blueprint: 'stages' must be a non-empty mapping"], warnings
     start = bp.get("start")
-    if start not in stages:
+    if not isinstance(start, str) or start not in stages:
         problems.append(f"blueprint: start '{start}' is not a stage")
     try:
         cfg_rounds = int(str(cfg.get("max_review_rounds", 3)))
     except ValueError:
         cfg_rounds = 3
-    edges, ends, declared_labels = {}, [], set()
+        warnings.append("blueprint: max_review_rounds in config.yml is not a whole number; assuming 3")
+    edges, nexts, ends, declared_labels = {}, {}, [], set()
 
     def role_ok(r):
         return isinstance(r, str) and (r in ROLE_ALIASES or r in known_roles)
@@ -2468,6 +2476,8 @@ def lint_blueprint(bp, cfg, roster_ids, known_roles, protocol_labels):
             elif not role_present(role) and not st.get("optional") and actor is None:
                 warnings.append(f"{w}: role '{role}' is not in your team and the stage is not optional, so nobody owns it")
         rv = st.get("review")
+        if isinstance(role, str) and (role == "builder" or role in BUILDER_ROLES) and not isinstance(rv, dict):
+            problems.append(f"{w}: a stage done by a builder needs a review (review: {{ by: reviewer, max_rounds: config, on_exceed: needs-human }})")
         if rv is not None:
             if not isinstance(rv, dict):
                 problems.append(f"{w}: review must be a mapping")
@@ -2499,16 +2509,18 @@ def lint_blueprint(bp, cfg, roster_ids, known_roles, protocol_labels):
                 elif isinstance(h, dict):
                     when = h.get("when", {})
                     lv = when.get("autonomy_level") if isinstance(when, dict) else None
-                    if isinstance(lv, list) and lv and all(isinstance(x, int) and x in (1, 2, 3) for x in lv) and set(when) == {"autonomy_level"}:
+                    if isinstance(lv, list) and lv and all(isinstance(x, int) and not isinstance(x, bool) and x in (1, 2, 3) for x in lv) and set(when) == {"autonomy_level"}:
                         levels = tuple(sorted(set(lv)))
                     else:
                         problems.append(f"{w}: gate.human.when must be {{ autonomy_level: [1, 2, 3 values] }}")
                 else:
                     problems.append(f"{w}: gate.human must be true or a 'when' mapping")
         need = BLUEPRINT_MIN_GATES.get(name)
+        if need is None and isinstance(role, str):
+            need = BLUEPRINT_MIN_GATES.get(ROLE_GATE.get(role))
         if need and (levels is None or not set(need) <= set(levels)):
             problems.append(f"{w}: the protocol needs a human gate at autonomy level(s) {list(need)} (docs/protocol.md section 6); this blueprint weakens it")
-        targets = []
+        targets, next_only = [], []
         nx = st.get("next")
         if nx is not None:
             if not isinstance(nx, list):
@@ -2521,6 +2533,7 @@ def lint_blueprint(bp, cfg, roster_ids, known_roles, protocol_labels):
                         problems.append(f"{w}: next points at unknown stage '{item['to']}'")
                     else:
                         targets.append(item["to"])
+                        next_only.append(item["to"])
         oa = st.get("on_anomaly")
         if oa is not None:
             if not isinstance(oa, dict) or set(oa) - {"write", "then"} or oa.get("then") not in stages:
@@ -2534,30 +2547,44 @@ def lint_blueprint(bp, cfg, roster_ids, known_roles, protocol_labels):
         elif not targets:
             problems.append(f"{w}: dead end: add next, or mark the final stage with end: true")
         edges[name] = targets
+        nexts[name] = next_only
         lb = st.get("labels")
         if lb is not None:
             if not isinstance(lb, list):
                 problems.append(f"{w}: labels must be a list")
             else:
                 for x in lb:
+                    if not isinstance(x, str):
+                        problems.append(f"{w}: every label must be text")
+                        continue
                     declared_labels.add(x)
                     if protocol_labels is not None and x not in protocol_labels:
                         problems.append(f"{w}: label '{x}' is not in the protocol's PR state machine (docs/protocol.md section 4)")
     rel = stages.get("release")
     if not isinstance(rel, dict):
         problems.append("blueprint: there must be a 'release' stage, and it must be done by a human")
-    elif rel.get("actor") != "human" or "role" in rel:
-        problems.append("blueprint stage 'release': must be actor: human with no role (agents never merge or release)")
+    else:
+        if rel.get("actor") != "human" or "role" in rel:
+            problems.append("blueprint stage 'release': must be actor: human with no role (agents never merge or release)")
+        extra = sorted(set(rel) - RELEASE_KEYS)
+        if extra:
+            problems.append(f"blueprint stage 'release': {', '.join(extra)} not allowed (the human release stage cannot be optional, reviewed or delegated; it takes only actor, exit, next, labels)")
+        if start == "release":
+            problems.append("blueprint: start cannot be 'release'; the work has to happen before the human release")
+    for req in BLUEPRINT_MIN_GATES:
+        if req not in stages:
+            problems.append(f"blueprint: stage '{req}' is required because the protocol puts a human gate on it (mark it optional: true if your team has no such role)")
     seen = set()
 
-    def walk(src, skip=None):
+    def walk(src, skip=None, graph=None):
+        graph = edges if graph is None else graph
         todo, out = [src], set()
         while todo:
             x = todo.pop()
-            if x in out or x == skip or x not in edges:
+            if x in out or x == skip or x not in graph:
                 continue
             out.add(x)
-            todo += edges[x]
+            todo += graph[x]
         return out
     if start in stages:
         seen = walk(start)
@@ -2571,6 +2598,10 @@ def lint_blueprint(bp, cfg, roster_ids, known_roles, protocol_labels):
                 problems.append(f"blueprint: stage '{e}' can be reached without passing the human release stage")
         if not ends:
             problems.append("blueprint: no stage is marked end: true")
+        after_release = walk("release", graph=nexts) if "release" in stages else set()  # what comes after the human release; incident loop-backs do not count
+        for name in stages:
+            if name in seen and name not in after_release and "release" not in walk(name):
+                problems.append(f"blueprint stage '{name}': cannot lead to the release stage (a loop with no way out)")
     if protocol_labels is not None and declared_labels:
         missing = sorted(protocol_labels - declared_labels)
         if missing:
@@ -2588,6 +2619,8 @@ def blueprint_findings(proj):
         bp = parse_mini_yaml(path.read_text(errors="replace"))
     except BlueprintError as e:
         return [f"{rel}: {e}"], [], True
+    except (OSError, RecursionError) as e:
+        return [f"{rel}: could not read it ({type(e).__name__})"], [], True
     cfg = read_config(proj)
     cfg["_proj"] = str(proj)
     try:
@@ -2600,7 +2633,10 @@ def blueprint_findings(proj):
     known |= {r["id"] for r in roster}
     pm = proj / ".autocraft" / "protocol.md"
     labels = set(re.findall(r"agent:[a-z]+(?:-[a-z]+)*", pm.read_text(errors="replace"))) if pm.exists() else None
-    problems, warnings = lint_blueprint(bp, cfg, {r["id"] for r in roster}, known, labels)
+    try:
+        problems, warnings = lint_blueprint(bp, cfg, {r["id"] for r in roster}, known, labels)
+    except (TypeError, AttributeError, KeyError, ValueError, RecursionError) as e:  # a malformed shape must be a finding, never a traceback
+        return [f"{rel}: the structure is not valid ({type(e).__name__}); compare it with templates/blueprint/blueprint.yaml"], [], True
     return [f"{rel}: {p}" for p in problems], [f"{rel}: {w}" for w in warnings], True
 
 

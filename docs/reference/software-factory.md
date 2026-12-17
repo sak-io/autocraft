@@ -2,23 +2,23 @@
 
 A "software factory" is a repeatable system in which agents do defined work and pass the result through checks and human gates, so that a request becomes an accepted change with evidence. Two open efforts describe it:
 
-- [open-software-factory/software-factory](https://github.com/open-software-factory/software-factory): an early project (no runnable factory yet) built around a traceable chain from intent to production evidence, with "visibility, traceability and operator control" as principles.
-- [Open Factory Spec (OFS)](https://github.com/warpdotdev/open-factory-spec) from Warp: a declarative, version-controlled description of a factory (`factory.yaml` plus workers, stages, transitions, gates, skills, runners, automations, scorers, benchmarks). Its version is v0.1 and it is initially maintained by Warp.
+- [open-software-factory/software-factory](https://github.com/open-software-factory/software-factory): a fast-moving project built around deterministic verification of agent work. Its `osf` CLI is written in Rust. As of December 2026 its README describes a first working "develop job" (read one work item, run a builder agent in a container, run the repository's deterministic checks and a review loop, open pull requests, record a journal), plus linting of prose and skill files, a scan for text that must never reach a public repository, change-risk reporting and a status block on pull requests. Check the repository for its current state.
+- [Open Factory Spec (OFS)](https://github.com/warpdotdev/open-factory-spec) from Warp: a declarative, version-controlled description of a factory (`factory.yaml` plus workers, stages, transitions, gates, skills, runners, automations, scorers, benchmarks). Warp publishes it under the MIT License. It is an early specification, so check the repository for its current version.
 
 This page says how autocraft relates to them, what is already aligned, what is missing, and the order in which we would close the gaps. Nothing here changes how autocraft behaves today.
 
-> Status: both efforts are young and their formats are still moving (Warp's own docs show `agents/<name>/agent.md` for existing factories and `workers/<name>/worker.md` for new ones, with `schemaVersion: v1alpha1`). Treat the mapping below as a plan to revisit, not a compatibility claim. It was written from the projects' public READMEs, blog posts and docs, not from the normative `SPEC.md`.
+> Status: both efforts are young and their formats are still moving (Warp's own docs show `agents/<name>/agent.md` for existing factories and `workers/<name>/worker.md` for new ones, with `schemaVersion: v1alpha1`; `v1alpha2` is accepted as an alias, and the two layouts cannot be mixed). Treat the mapping below as a plan to revisit, not a compatibility claim. It was written from the projects' public READMEs, blog posts and docs, not from the normative `SPEC.md`.
 
 ## Where autocraft sits
 
-autocraft is the **team and protocol layer**: roles, workflows, written rules and committed artifacts, exported to the AI tool you already use. It has no runtime of its own. A factory runtime (a service that triggers runs, provisions sandboxes and routes work) is a different layer. The aim is for autocraft to be the neutral place where the team is *authored*, and for a runtime to be a place it can run.
+autocraft is the **team and protocol layer**: roles, workflows, written rules and committed artifacts, exported to the AI tool you already use. It has no runtime of its own. A factory runtime (a service that triggers runs, provisions sandboxes and routes work) is a different layer. The aim is for autocraft to be the neutral place where the team is *authored*, so that a runtime could load it. autocraft does not plan to build that runtime (see roadmap step 5).
 
 ## Concept mapping
 
 | Factory concept | autocraft today | Aligned? |
 |---|---|---|
-| Traceable chain: intent, work, verification, delivery, evidence | Artifact chain in [protocol section 17](../protocol.md): intent, spec, plan, handoff blocks, reviews, release checklist, all committed | Yes. Production evidence is the weakest link (see roadmap) |
-| Human gates | Spec gate at `autonomy_level` 1, `needs-human` after `max_review_rounds`, production gate with `RELEASE_APPROVAL`, humans merge | Yes, and enforced by hooks in Claude Code, Cursor and Gemini CLI |
+| Traceable chain: intent, work, verification, delivery, evidence | Artifact chain in [protocol section 17](../protocol.md) (intent, spec, plan, review), handoff blocks ([section 2](../protocol.md)) and the release checklist (`templates/release/release-checklist.md`), all committed | Yes. Production evidence is the weakest link (see roadmap) |
+| Human gates | Spec gate at `autonomy_level` 1, `needs-human` after `max_review_rounds`, production gate with `RELEASE_APPROVAL`, humans merge | Yes. Only the production gate is enforced by hooks (Claude Code, Cursor, Gemini CLI); the others are protocol instructions |
 | Foreman that routes work | The main session coordinates roles; a role cannot call another role | Partly. Routing is done by the session, not declared |
 | Workers / agents | The 22 role files in `roles/`, grouped into 10 teams | Yes |
 | Stages and transitions | Lifecycle and the PR label state machine ([protocol section 4](../protocol.md)); an opt-in [blueprint](blueprint.md) describes the stages as data that `doctor` checks | Partly. The label chain stays hand-written |
@@ -48,5 +48,5 @@ Each step is useful on its own and none requires the next.
 ## Open questions
 
 - Which OFS version to pin once it is stable, and whether Warp's hosted format and the open spec stay the same.
-- Whether a gate in OFS (a question answered in the originating conversation) can map cleanly to autocraft's gates (a PR label and a human decision), or needs an adapter.
+- Whether a gate in OFS (a question for a person, with a prompt and outputs, per Warp's docs) can map cleanly to autocraft's gates (a PR label and a human decision), or needs an adapter.
 - Whether the `osf` CLI's checks (prose and skill linting, public-repo leak scan, change risk) overlap with `autocraft doctor` enough to share a rule set.

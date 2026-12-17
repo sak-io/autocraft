@@ -13,11 +13,12 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
-FRAMEWORK_PATHS = ("bin/", "roles/", "teams/", "workflows/", "templates/", "archetypes/", "capabilities/", "scripts/")
+FRAMEWORK_PATHS = ("bin/", "roles/", "teams/", "workflows/", "templates/", "archetypes/", "capabilities/")  # what ships to users; tests and CI scripts do not
 DOC_PATHS = ("README.md", "CONTRIBUTING.md", "docs/")
 FENCE = re.compile(r"^```.*?^```", re.M | re.S)
-LINK = re.compile(r"(?<!\!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+LINK = re.compile(r"(?<!\!)\[[^\]]*\]\(\s*(<[^>]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+\"[^\"]*\")?\s*\)")
 
 
 def md_files(root):
@@ -36,7 +37,7 @@ def links(path):
     """relative link targets in a markdown file, outside code fences, as resolved paths (anchors dropped)"""
     text = FENCE.sub("", path.read_text(errors="replace"))
     for m in LINK.finditer(text):
-        t = m.group(1).split("#", 1)[0]
+        t = unquote(m.group(1).strip("<>")).split("#", 1)[0].split("?", 1)[0]
         if t and not re.match(r"^[a-z][a-z0-9+.-]*:", t) and not t.startswith("/"):
             yield (path.parent / t).resolve(), m.group(1)
 
@@ -57,9 +58,9 @@ def check_consistency(root):
     if not cmds:
         problems.append("could not read the CLI's subcommands from `bin/autocraft --help`")
     for c in cmds:
-        if not re.search(rf"autocraft\s+(?:[\w\-]+\|)?{re.escape(c)}(?![\w-])", doc):
+        if not re.search(rf"autocraft\s+(?:[\w\-]+\|)*{re.escape(c)}(?![\w-])", doc):
             problems.append(f"bin/autocraft: the module docstring does not list the `{c}` command")
-        if not any(re.search(rf"(?<![\w-]){re.escape(c)}(?![\w-])", line) for line in readme.splitlines() if "autocraft" in line):
+        if not any(re.search(rf"(?<![\w-]){re.escape(c)}(?![\w-])", line) for line in readme.splitlines() if line.lstrip().startswith("|") and "autocraft" in line):
             problems.append(f"README.md: the command table does not mention `autocraft {c}`")
     files = md_files(root)
     linked = set()
@@ -80,11 +81,28 @@ def check_consistency(root):
     }
     for pat, keys in ((r"(\d+) archetypes", ("archetypes",)), (r"(\d+) roles\s*\S+\s*(\d+) teams", ("roles", "teams"))):
         m = re.search(pat, readme)
-        if m:
-            for key, said in zip(keys, m.groups()):
-                if counts[key] is not None and int(said) != counts[key]:
-                    problems.append(f"README.md says {said} {key}, but the repository has {counts[key]}")
+        if not m:
+            if readme:
+                problems.append(f"README.md: could not find the count of {' and '.join(keys)} (expected a phrase like '{counts[keys[0]]} {keys[0]}'); update scripts/check_docs.py if the wording changed on purpose")
+            continue
+        for key, said in zip(keys, m.groups()):
+            if counts[key] is not None and int(said) != counts[key]:
+                problems.append(f"README.md says {said} {key}, but the repository has {counts[key]}")
     return problems
+
+
+def check_docs_impact(body):
+    """the PR description needs a 'Docs impact' section with at least one real answer (not the empty template)"""
+    text = FENCE.sub("", body)
+    m = re.search(r"^#+\s*docs impact\b.*$", text, re.I | re.M)
+    if not m:
+        return ["the PR description has no 'Docs impact' section: say which docs changed (user, product, tech, architecture, examples, README), or `none: <reason>`"]
+    section = re.split(r"^#+\s", text[m.end():], maxsplit=1, flags=re.M)[0]
+    section = re.sub(r"<!--.*?-->", "", section, flags=re.S)
+    answered = [ln for ln in section.splitlines() if ln.strip() and not re.match(r"^\s*[-*]?\s*[^:]{1,80}:\s*$", ln)]
+    if not answered:
+        return ["the 'Docs impact' section is empty: for each kind of doc say what changed, or `none: <reason>`"]
+    return []
 
 
 def changed_files(root, base):
@@ -96,8 +114,8 @@ def changed_files(root, base):
 
 def check_changed(root, base, na=False, body=None):
     problems = []
-    if body is not None and not re.search(r"^#+\s*docs impact\b", body, re.I | re.M):
-        problems.append("the PR description has no 'Docs impact' section: say which docs changed (user, product, tech, architecture, examples, README), or why none needed to")
+    if body is not None:
+        problems += check_docs_impact(body)
     files = changed_files(root, base)
     framework = [f for f in files if f.startswith(FRAMEWORK_PATHS)]
     docs = [f for f in files if f in DOC_PATHS or f.startswith(DOC_PATHS)]

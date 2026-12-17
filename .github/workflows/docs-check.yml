@@ -8,7 +8,7 @@ permissions:
 jobs:
   docs:
     name: docs updated
-    if: github.actor != 'dependabot[bot]'
+    if: github.event.pull_request.user.type != 'Bot'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

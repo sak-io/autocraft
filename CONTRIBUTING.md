@@ -38,7 +38,7 @@ python3 scripts/test_cli.py
 - a doc is not linked from any other doc, or a relative link is broken;
 - the counts in the README diagram (roles, teams, archetypes) no longer match the repository.
 
-On pull requests, CI also fails when files under `bin/`, `roles/`, `teams/`, `workflows/`, `templates/`, `archetypes/`, `capabilities/` or `scripts/` change and no documentation file does, and when the PR description has no **Docs impact** section. If a change truly needs no docs (for example a typo in a script comment), say why in **Docs impact** and add the `docs-not-needed` label.
+On pull requests, CI also fails when files under `bin/`, `roles/`, `teams/`, `workflows/`, `templates/`, `archetypes/` or `capabilities/` (what ships to users) change and no documentation file does, and when the PR description has no **Docs impact** section or leaves it empty. Changes to tests and CI scripts under `scripts/` are not gated. If a change truly needs no docs (for example an internal refactor with no visible effect), write `none: <reason>` in **Docs impact** and add the `docs-not-needed` label. PRs opened by bots (dependency updates) are skipped.
 
 These checks catch the obvious misses. They cannot tell whether the docs are *right*, so reviewers read the docs in the diff as carefully as the code.
 

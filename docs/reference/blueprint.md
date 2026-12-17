@@ -23,12 +23,13 @@ Problems (exit code 1):
 
 | Rule | Why |
 |---|---|
-| `release` exists, is `actor: human`, and has no `role` | Agents never merge or release |
+| `release` exists, is `actor: human`, has no `role`, takes only `actor`, `exit`, `next` and `labels` (so it cannot be `optional`, reviewed or delegated), and is not the `start` stage | Agents never merge or release, and the human step cannot be skipped |
 | No `end: true` stage can be reached without passing `release` | There is no route around the human |
 | Every `review` has `on_exceed: needs-human` | Review loops escalate; they do not run forever |
 | `review.max_rounds` is a number no larger than `max_review_rounds`, or `config` | A blueprint can tighten, not loosen |
-| The gates the protocol requires stay: spec at level 1, architecture at levels 1 and 2, onboarding at level 1 | Protocol section 6 |
-| Every `next` and `on_anomaly.then` names a real stage; every stage is reachable from `start`; a stage with no way forward is marked `end: true` | No dead ends or orphans |
+| The stages `spec`, `architecture` and `onboarding` exist (mark them `optional: true` if your team has no such role), and the gates the protocol requires stay on them: spec at level 1, architecture at levels 1 and 2, onboarding at level 1. A stage run by `requirements-analyst`, `architect` or `repo-onboarder` needs the same gate, so renaming does not dodge it | Protocol section 6 |
+| A stage done by a builder has a `review` | Independent review is not optional |
+| Every `next` and `on_anomaly.then` names a real stage; every stage is reachable from `start` and can lead to `release` (stages after the release are exempt); a stage with no way forward is marked `end: true` | No dead ends, orphans or loops with no way out |
 | Roles are real (`autocraft list roles`, your custom roles, or the aliases below) | Catches typos |
 | No unknown keys; `schema` is `autocraft-blueprint/v0`; the file parses | Catches typos |
 | A stage's `labels` exist in the protocol's PR state machine | Cross-check |
@@ -40,7 +41,7 @@ Warnings (exit code stays 0):
 
 ## Format
 
-A small YAML subset, parsed with the standard library only: comments, `key: value`, nested blocks, `- ` lists and inline `{ }` and `[ ]`. Quote text that contains a colon. Anything else is reported with its line number rather than guessed at.
+A small YAML subset, parsed with the standard library only: comments, `key: value`, nested blocks, `- ` lists and inline `{ }` and `[ ]`. Quote text that contains a colon. Anything else is reported with its line number rather than guessed at: block mappings inside list items (write `- { to: stage }`), nesting deeper than 20 levels, and so on. A malformed file is reported as a problem; it never crashes `doctor`.
 
 ```yaml
 schema: autocraft-blueprint/v0
