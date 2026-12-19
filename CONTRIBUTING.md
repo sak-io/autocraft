@@ -35,10 +35,10 @@ python3 scripts/test_cli.py
 `python3 scripts/check_docs.py` (part of `validate.sh`) fails when:
 
 - a CLI command is missing from the module docstring or the README command table;
-- a doc is not linked from any other doc, or a relative link is broken;
+- a doc cannot be reached from `README.md` or `docs/README.md` by following links (two docs that only link to each other do not count), or a relative link is broken. Inline links and reference-style links (`[x]: path`) are checked; links written inside code (backticks or fenced blocks) are ignored;
 - the counts in the README diagram (roles, teams, archetypes) no longer match the repository.
 
-On pull requests, CI also fails when files under `bin/`, `roles/`, `teams/`, `workflows/`, `templates/`, `archetypes/` or `capabilities/` (what ships to users) change and no documentation file does, and when the PR description has no **Docs impact** section or leaves it empty. Changes to tests and CI scripts under `scripts/` are not gated. If a change truly needs no docs (for example an internal refactor with no visible effect), write `none: <reason>` in **Docs impact** and add the `docs-not-needed` label. PRs opened by bots (dependency updates) are skipped.
+On pull requests, CI also fails when files under `bin/`, `roles/`, `teams/`, `workflows/`, `templates/`, `archetypes/` or `capabilities/` (what ships to users) change and no documentation file does, and when the PR description has no **Docs impact** section. Documentation files are `README.md`, `CONTRIBUTING.md`, anything under `docs/` and anything under `examples/` (the Examples row above). `archetypes/README.md` and `capabilities/README.md` are indexes: editing them is not a framework change by itself. In **Docs impact**, every line the PR template lists (user, product, tech, architecture, examples and README) must have an answer: what changed, or `none: <reason>`. A blank, `TBD`, `TODO` or a bare `none` is not an answer. Changes to tests and CI scripts under `scripts/` are not gated. If a change truly needs no docs (for example an internal refactor with no visible effect), write `none: <reason>` on each line and add the `docs-not-needed` label. PRs opened by bots (dependency updates) are skipped.
 
 These checks catch the obvious misses. They cannot tell whether the docs are *right*, so reviewers read the docs in the diff as carefully as the code.
 

@@ -3,6 +3,11 @@ name: docs
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+# Edited and labeled events can arrive in quick succession; only the newest run for a pull request counts, so a stale run cannot finish last
+# and leave a red check. (GitHub does not start pull_request workflows on a PR with merge conflicts: the check is then absent, not failing.)
+concurrency:
+  group: docs-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

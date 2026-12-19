@@ -6,8 +6,11 @@
         --na                                          the change needs no docs (CI passes this when the PR has the `docs-not-needed` label)
         --pr-body-file FILE                           the PR description must have a 'Docs impact' section
 
-Consistency means: every CLI command is in the module docstring and the README; every doc is linked from another doc; every relative
-link resolves; the counts in the README diagram match the repository. Exit code 1 on any problem."""
+Consistency means: every CLI command is in the module docstring and the README; every doc can be reached by following links from README.md
+or docs/README.md (two docs that only link to each other do not count); every relative link resolves (inline, and reference-style
+`[x]: path`; links in code are ignored); the counts in the README diagram match the repository.
+The pull request checks: a change to the framework must change the docs (README, CONTRIBUTING, docs/ or examples/); the description needs a
+'Docs impact' section in which every kind of doc listed in the PR template has an answer. Exit code 1 on any problem."""
 import argparse
 import re
 import subprocess
@@ -16,8 +19,15 @@ from pathlib import Path
 from urllib.parse import unquote
 
 FRAMEWORK_PATHS = ("bin/", "roles/", "teams/", "workflows/", "templates/", "archetypes/", "capabilities/")  # what ships to users; tests and CI scripts do not
-DOC_PATHS = ("README.md", "CONTRIBUTING.md", "docs/")
-FENCE = re.compile(r"^```.*?^```", re.M | re.S)
+NOT_FRAMEWORK = ("archetypes/README.md", "capabilities/README.md")  # indexes of those folders: editing one is a docs edit, not a framework change
+DOC_PATHS = ("README.md", "CONTRIBUTING.md", "docs/", "examples/")  # examples are a kind of doc (CONTRIBUTING.md)
+DOC_ROOTS = ("README.md", "docs/README.md")  # every doc must be reachable from one of these
+DOC_KINDS = ("user docs", "product docs", "tech docs", "architecture docs", "examples and readme")  # the lines of the PR template's Docs impact section
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,}).*?^ {0,3}\1[`~]*[ \t]*$", re.M | re.S)
+INLINE_CODE = re.compile(r"(`+)(?!`).+?(?<!`)\1(?!`)", re.S)
+REF_DEF = re.compile(r"^ {0,3}\[[^\]]+\]:[ \t]*(<[^>]+>|\S+)", re.M)
+HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
+PLACEHOLDERS = {"tbd", "todo", "?", "...", "\u2026", "-", "fixme"}
 LINK = re.compile(r"(?<!\!)\[[^\]]*\]\(\s*(<[^>]+>|(?:[^()\s]|\([^()\s]*\))+)(?:\s+\"[^\"]*\")?\s*\)")
 
 
@@ -34,12 +44,14 @@ def md_files(root):
 
 
 def links(path):
-    """relative link targets in a markdown file, outside code fences, as resolved paths (anchors dropped)"""
-    text = FENCE.sub("", path.read_text(errors="replace"))
-    for m in LINK.finditer(text):
-        t = unquote(m.group(1).strip("<>")).split("#", 1)[0].split("?", 1)[0]
+    """relative link targets in a markdown file as resolved paths (anchors dropped): inline `[x](t)` and reference definitions `[x]: t`;
+    text inside code fences and inline code is ignored"""
+    text = INLINE_CODE.sub("", FENCE.sub("", HTML_COMMENT.sub("", path.read_text(errors="replace"))))
+    raws = [m.group(1) for m in LINK.finditer(text)] + [m.group(1) for m in REF_DEF.finditer(text)]
+    for raw in raws:
+        t = unquote(raw.strip("<>")).split("#", 1)[0].split("?", 1)[0]
         if t and not re.match(r"^[a-z][a-z0-9+.-]*:", t) and not t.startswith("/"):
-            yield (path.parent / t).resolve(), m.group(1)
+            yield (path.parent / t).resolve(), raw
 
 
 def subcommands(root):
@@ -63,16 +75,30 @@ def check_consistency(root):
         if not any(re.search(rf"(?<![\w-]){re.escape(c)}(?![\w-])", line) for line in readme.splitlines() if line.lstrip().startswith("|") and "autocraft" in line):
             problems.append(f"README.md: the command table does not mention `autocraft {c}`")
     files = md_files(root)
-    linked = set()
+    known = {f.resolve() for f in files}
+    graph = {f.resolve(): set() for f in files}  # which docs each doc links to
     for f in files:
         for target, raw in links(f):
             if target.exists():
-                linked.add(target)
+                if target in known and target != f.resolve():
+                    graph[f.resolve()].add(target)
             else:
                 problems.append(f"{f.relative_to(root)}: broken link ({raw})")
+    reached = set()
+    todo = [(root / r).resolve() for r in DOC_ROOTS if (root / r).exists()]
+    while todo:
+        x = todo.pop()
+        if x not in reached:
+            reached.add(x)
+            todo += graph.get(x, ())
+    linked_by_anyone = {t for src, ts in graph.items() for t in ts}
     for f in files:
-        if f.relative_to(root).parts[0] == "docs" and f.name != "README.md" and f.resolve() not in linked:
-            problems.append(f"{f.relative_to(root)}: not linked from any other doc (add it to docs/README.md or the README)")
+        rel = f.relative_to(root)
+        if rel.parts[0] == "docs" and str(rel) != "docs/README.md" and f.resolve() not in reached:
+            if f.resolve() in linked_by_anyone:
+                problems.append(f"{rel}: not reachable from README.md or docs/README.md (it is linked only from docs that are not reachable themselves)")
+            else:
+                problems.append(f"{rel}: not linked from any other doc (add it to docs/README.md or the README)")
     # the counts in the README diagram
     counts = {
         "archetypes": len([d for d in (root / "archetypes").iterdir() if d.is_dir()]) if (root / "archetypes").is_dir() else None,
@@ -91,18 +117,50 @@ def check_consistency(root):
     return problems
 
 
+def kind_line(line):
+    """(kind, answer) for a bullet like `- User docs (docs/user): updated the guide`, else None"""
+    m = re.match(r"^\s*[-*]\s*([^:(]{1,60}?)\s*(?:\([^)]*\))?\s*:\s*(.*?)\s*$", line)
+    return (m.group(1).strip().lower(), m.group(2)) if m else None
+
+
+def weak_answer(answer):
+    a = answer.strip().strip("`*_ ").lower()
+    if not a or a in PLACEHOLDERS:
+        return "is empty or a placeholder"
+    if a in ("none", "n/a", "na"):
+        return "says none without a reason (write `none: <reason>`)"
+    return None
+
+
 def check_docs_impact(body):
-    """the PR description needs a 'Docs impact' section with at least one real answer (not the empty template)"""
-    text = FENCE.sub("", body)
+    """the PR description needs a 'Docs impact' section: every bullet of the template's kinds must be answered (not empty, not TBD), and
+    if any of the template's kinds is there, all of them must be. A heading inside an HTML comment does not count."""
+    text = FENCE.sub("", HTML_COMMENT.sub("", body.replace("\r\n", "\n")))
     m = re.search(r"^#+\s*docs impact\b.*$", text, re.I | re.M)
     if not m:
         return ["the PR description has no 'Docs impact' section: say which docs changed (user, product, tech, architecture, examples, README), or `none: <reason>`"]
     section = re.split(r"^#+\s", text[m.end():], maxsplit=1, flags=re.M)[0]
-    section = re.sub(r"<!--.*?-->", "", section, flags=re.S)
-    answered = [ln for ln in section.splitlines() if ln.strip() and not re.match(r"^\s*[-*]?\s*[^:]{1,80}:\s*$", ln)]
+    lines = [ln for ln in section.splitlines() if ln.strip()]
+    problems, seen, answered = [], set(), 0
+    for ln in lines:
+        kl = kind_line(ln)
+        kind, answer = kl if kl else ("", re.sub(r"^\s*[-*]?\s*", "", ln))
+        why = weak_answer(answer)
+        if why:
+            if kl:  # a labelled bullet that is left blank or says TBD
+                problems.append(f"'Docs impact': '{ln.strip()}' {why}")
+        else:
+            answered += 1
+        known = next((k for k in DOC_KINDS if kind.startswith(k) or (kind and k.startswith(kind))), None)
+        if known:
+            seen.add(known)
     if not answered:
         return ["the 'Docs impact' section is empty: for each kind of doc say what changed, or `none: <reason>`"]
-    return []
+    if seen:
+        missing = [k for k in DOC_KINDS if k not in seen]
+        if missing:
+            problems.append(f"'Docs impact': no line for {', '.join(missing)}; say what changed or `none: <reason>` for each kind")
+    return problems
 
 
 def changed_files(root, base):
@@ -117,11 +175,11 @@ def check_changed(root, base, na=False, body=None):
     if body is not None:
         problems += check_docs_impact(body)
     files = changed_files(root, base)
-    framework = [f for f in files if f.startswith(FRAMEWORK_PATHS)]
-    docs = [f for f in files if f in DOC_PATHS or f.startswith(DOC_PATHS)]
+    framework = [f for f in files if f.startswith(FRAMEWORK_PATHS) and f not in NOT_FRAMEWORK]
+    docs = [f for f in files if f.startswith(DOC_PATHS)]
     if framework and not docs and not na:
         problems.append(f"{len(framework)} framework file(s) changed (e.g. {framework[0]}) but no documentation did. Update the user, product, tech and "
-                        "architecture docs, and the examples and README where they apply (CONTRIBUTING.md). If truly none is needed, add the `docs-not-needed` label and say why.")
+                        "architecture docs, and the examples (examples/) and README where they apply (CONTRIBUTING.md). If truly none is needed, add the `docs-not-needed` label and say why.")
     return problems
 
 

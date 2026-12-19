@@ -1576,7 +1576,8 @@ class DocsCheckTests(TempCase):
         chk = self.mod()["check_docs_impact"]
         template = "## Docs impact\n<!-- say what changed -->\n- User docs:\n- Product docs (README):\n- Tech docs:\n\n## Risk\nlow\n"
         self.assertEqual(len(chk(template)), 1)
-        self.assertEqual(chk(template.replace("- User docs:\n", "- User docs: none: no user-facing change\n")), [])
+        one = chk(template.replace("- User docs:\n", "- User docs: none: no user-facing change\n"))
+        self.assertTrue(any("'- Product docs (README):' is empty" in p for p in one), one)  # one answered line is not enough
         self.assertEqual(chk("## Docs impact\nnone: typo in a script comment\n"), [])
         self.assertEqual(len(chk("```\n## Docs impact\n- README: x\n```\n")), 1)  # a heading inside a code fence is not a section
 
@@ -1598,6 +1599,100 @@ class DocsCheckTests(TempCase):
         r = (t / "README.md").read_text()
         (t / "README.md").write_text("\n".join(l if "blueprint" not in l else "Some prose about autocraft and the blueprint command." for l in r.splitlines()))
         self.assertTrue(any("README.md" in p and "blueprint" in p for p in self.mod()["check_consistency"](t)))
+
+    # --- found in review of #33 ---
+    def lc(self, t):
+        return t / "docs" / "reference" / "lifecycle.md"
+
+    def test_links_inside_inline_code_are_ignored(self):
+        t = self.tree()
+        self.lc(t).write_text(self.lc(t).read_text() + "\nWrite `[x](nope.md)` or ``[y](also-nope.md)`` to link.\n\n~~~\n[z](nope3.md)\n~~~\n")
+        self.assertEqual(self.mod()["check_consistency"](t), [])
+        self.lc(t).write_text(self.lc(t).read_text() + "\nbut [real](nope4.md) is still checked\n")
+        self.assertTrue(any("nope4.md" in p for p in self.mod()["check_consistency"](t)))
+
+    def test_reference_style_links_count_and_are_checked(self):
+        t = self.tree()
+        (t / "docs" / "reference" / "refonly.md").write_text("# Linked by reference only\n")
+        self.lc(t).write_text(self.lc(t).read_text() + "\nSee [the page][r] and [gone][g].\n\n[r]: refonly.md\n[g]: <missing page.md> \"title\"\n[web]: https://example.com/x\n")
+        out = self.mod()["check_consistency"](t)
+        self.assertFalse(any("refonly.md" in p for p in out), out)  # linked, so not an orphan
+        self.assertTrue(any("missing page.md" in p and "broken link" in p for p in out), out)
+        self.assertFalse(any("example.com" in p for p in out), out)
+
+    def test_two_orphan_docs_that_only_link_to_each_other_are_reported(self):
+        t = self.tree()
+        d = t / "docs" / "reference"
+        (d / "orphan-a.md").write_text("# A\n[b](orphan-b.md)\n")
+        (d / "orphan-b.md").write_text("# B\n[a](orphan-a.md) and [itself](orphan-b.md)\n")
+        out = self.mod()["check_consistency"](t)
+        self.assertTrue(any("orphan-a.md" in p and "not reachable" in p for p in out), out)
+        self.assertTrue(any("orphan-b.md" in p and "not reachable" in p for p in out), out)
+        self.lc(t).write_text(self.lc(t).read_text() + "\n[a](orphan-a.md)\n")  # one real link from the tree makes both reachable
+        self.assertEqual(self.mod()["check_consistency"](t), [])
+
+    def test_a_doc_linked_only_from_an_unreachable_doc_is_reported_with_a_precise_message(self):
+        t = self.tree()
+        d = t / "docs" / "reference"
+        (d / "lonely.md").write_text("# Lonely\n")
+        (d / "island.md").write_text("# Island\n[lonely](lonely.md)\n")
+        out = "\n".join(self.mod()["check_consistency"](t))
+        self.assertIn("island.md: not linked from any other doc", out)
+        self.assertIn("lonely.md: not reachable", out)
+
+    def test_docs_impact_ignores_a_heading_inside_an_html_comment(self):
+        chk = self.mod()["check_docs_impact"]
+        self.assertEqual(len(chk("<!--\n## Docs impact\n- README: updated\n-->\n## Risk\nlow\n")), 1)
+        self.assertEqual(chk("<!-- note -->\n## Docs impact\n<!-- ## Docs impact -->\n- README: updated\n"), [])
+        self.assertEqual(chk("## Docs impact\r\n- README: updated\r\n"), [])  # a body from the GitHub UI
+
+    def test_docs_impact_needs_every_kind_answered_and_not_tbd(self):
+        chk = self.mod()["check_docs_impact"]
+        full = ("## Docs impact\n- User docs (docs/user): updated the guide\n- Product docs (README, docs/README): README row added\n"
+                "- Tech docs (docs/reference, CLI docstring): none: no new option\n- Architecture docs (protocol, lifecycle, guardrails): protocol 17\n"
+                "- Examples and README: none: no example shows it\n")
+        self.assertEqual(chk(full), [])
+        for placeholder in ("TBD", "tbd", "TODO", "?", "none", "N/A"):
+            with self.subTest(placeholder=placeholder):
+                out = chk(full.replace("none: no new option", placeholder))
+                self.assertEqual(len(out), 1, out)
+                self.assertIn("Tech docs", out[0])
+        out = chk(full.replace("- Tech docs (docs/reference, CLI docstring): none: no new option\n", ""))
+        self.assertTrue(any("no line for tech docs" in p for p in out), out)  # dropping a kind's line is not an answer
+        self.assertEqual(len(chk(full.replace("updated the guide", ""))), 1)
+        self.assertEqual(chk("## Docs impact\n- README: updated\n"), [])  # free-form answers stay allowed
+
+    def test_the_kinds_the_check_knows_are_the_ones_the_template_lists(self):
+        ns = self.mod()
+        for tpl in (ROOT / ".github" / "pull_request_template.md",):
+            section = tpl.read_text().split("## Docs impact", 1)[1].split("\n## ", 1)[0]
+            kinds = [ns["kind_line"](ln)[0] for ln in section.splitlines() if ns["kind_line"](ln)]
+            self.assertEqual(sorted(kinds), sorted(ns["DOC_KINDS"]))
+
+    def test_the_readmes_of_archetypes_and_capabilities_are_not_framework_changes(self):
+        chk = self.mod()["check_changed"]
+        for f in ("archetypes/README.md", "capabilities/README.md"):
+            with self.subTest(f=f):
+                shutil.rmtree(self.tmp / "g", ignore_errors=True)
+                self.assertEqual(chk(self.change_repo(f), "main"), [])
+        shutil.rmtree(self.tmp / "g")
+        out = chk(self.change_repo("capabilities/payments.md"), "main")  # a real capability file is still framework
+        self.assertEqual(len(out), 1)
+
+    def test_examples_satisfy_the_docs_gate(self):
+        shutil.rmtree(self.tmp / "g", ignore_errors=True)
+        self.assertEqual(self.mod()["check_changed"](self.change_repo("bin/tool", "examples/app/README.md"), "main"), [])
+
+    def test_docs_path_prefix_is_not_confused_with_a_similar_name(self):
+        shutil.rmtree(self.tmp / "g", ignore_errors=True)
+        out = self.mod()["check_changed"](self.change_repo("bin/tool", "docs-old/x.md", "examples-old/y.py"), "main")
+        self.assertEqual(len(out), 1)
+
+    def test_the_workflow_cancels_superseded_runs(self):
+        wf = (ROOT / ".github" / "workflows" / "docs-check.yml").read_text()
+        self.assertRegex(wf, r"(?m)^concurrency:")
+        self.assertIn("cancel-in-progress: true", wf)
+        self.assertIn("github.event.pull_request.number", wf)
 
     def test_the_rule_is_in_the_protocol_the_roles_and_the_templates(self):
         read = lambda *p: (ROOT.joinpath(*p)).read_text()
