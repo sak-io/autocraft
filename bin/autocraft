@@ -2269,6 +2269,7 @@ ROLE_ALIASES = {"builder": BUILDER_ROLES, "reviewer": REVIEWER_ROLES}
 BLUEPRINT_MIN_GATES = {"spec": (1,), "architecture": (1, 2), "onboarding": (1,)}
 ROLE_GATE = {"requirements-analyst": "spec", "architect": "architecture", "repo-onboarder": "onboarding"}  # a stage cannot dodge its gate by being renamed
 RELEASE_KEYS = {"actor", "exit", "next", "labels"}  # the human release stage takes nothing that could skip or delegate it
+BP_MAX_DEPTH = 20  # nesting limit for blocks and for inline { } / [ ]
 BP_TOP_KEYS = {"schema", "name", "start", "stages"}
 BP_STAGE_KEYS = {"role", "actor", "optional", "reads", "writes", "exit", "gate", "review", "next", "labels", "on_anomaly", "end"}
 
@@ -2309,8 +2310,8 @@ def _mini_scalar(tok):
 def _mini_flow(s, pos=0, depth=0):
     """parse one inline value ({...}, [...] or a scalar) starting at pos -> (value, next_pos)"""
     n = len(s)
-    if depth > 20:
-        raise BlueprintError("nested more than 20 levels deep")
+    if depth > BP_MAX_DEPTH:
+        raise BlueprintError(f"nested more than {BP_MAX_DEPTH} levels deep")
     while pos < n and s[pos] == " ":
         pos += 1
     if pos >= n:
@@ -2328,6 +2329,8 @@ def _mini_flow(s, pos=0, depth=0):
             if s[pos] == close:
                 pos += 1
                 break
+            if s[pos] == ",":
+                raise BlueprintError("an empty item between commas")
             if c == "{":
                 m = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_.\-]*)\s*:\s*").match(s, pos)
                 if not m:
@@ -2359,7 +2362,16 @@ def _mini_flow(s, pos=0, depth=0):
     start = pos
     while pos < n and s[pos] not in ",]}":
         pos += 1
-    return _mini_scalar(s[start:pos]), pos
+    raw = s[start:pos].strip()
+    if raw[:1] in ("&", "*", "!"):
+        raise BlueprintError(f"'{raw}': YAML anchors, aliases and tags ({raw[0]}) are not supported; write the value out in full (quote text that starts with {raw[0]})")
+    if raw[:1] in ("|", ">"):
+        raise BlueprintError(f"'{raw[:1]}' block text is not supported; write the text on one line in quotes")
+    if raw.startswith("- ") or raw == "-":
+        raise BlueprintError("a list cannot start on the same line as its key; put each '- item' on its own line, indented under the key (or write [a, b])")
+    if ": " in raw or raw.endswith(":"):
+        raise BlueprintError(f"'{raw}' contains a colon, so it is ambiguous (a missing comma, or text that needs quotes)")
+    return _mini_scalar(raw), pos
 
 
 def _mini_value(text, lineno):
@@ -2374,13 +2386,16 @@ def _mini_value(text, lineno):
 
 def parse_mini_yaml(text):
     """A deliberately small YAML subset for blueprints (stdlib only): comments, block mappings, `- ` lists, and inline { } / [ ] values.
-    Anything else raises BlueprintError with the line number, rather than being guessed at."""
+    Unsupported YAML (anchors, tags, block text, document markers, block mappings inside list items, lists at the same indent as their key)
+    raises BlueprintError with the line number. A few odd inputs may still be read in a way the author did not intend, so `doctor` checks the result."""
     rows = []
     text = text.lstrip("\ufeff")
     for no, raw in enumerate(text.splitlines(), 1):
         line = _mini_comment(raw).rstrip()
         if not line.strip():
             continue
+        if line.strip() in ("---", "...") or line.startswith(("--- ", "... ")):
+            raise BlueprintError(f"line {no}: YAML document markers (--- and ...) are not supported; delete the line")
         if "\t" in line[: len(line) - len(line.lstrip())]:
             raise BlueprintError(f"line {no}: tabs are not allowed for indentation")
         rows.append((len(line) - len(line.lstrip(" ")), line.strip(), no))
@@ -2388,7 +2403,9 @@ def parse_mini_yaml(text):
         raise BlueprintError("the file is empty")
     key_re = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.\-]*):(?:\s+(.*))?$")
 
-    def block(i, indent):
+    def block(i, indent, depth=0):
+        if depth > BP_MAX_DEPTH:
+            raise BlueprintError(f"line {rows[i][2]}: nested more than {BP_MAX_DEPTH} levels deep")
         if rows[i][1].startswith("- ") or rows[i][1] == "-":
             out = []
             while i < len(rows) and rows[i][0] == indent and (rows[i][1].startswith("- ") or rows[i][1] == "-"):
@@ -2404,6 +2421,8 @@ def parse_mini_yaml(text):
         while i < len(rows) and rows[i][0] == indent:
             _, content, no = rows[i]
             m = key_re.match(content)
+            if not m and (content.startswith("- ") or content == "-"):
+                raise BlueprintError(f"line {no}: indent list items under their key (a '- ' line must be indented further than the key above it)")
             if not m:
                 raise BlueprintError(f"line {no}: expected 'key: value' (quote text that contains a colon)")
             k, v = m.group(1), m.group(2)
@@ -2412,7 +2431,7 @@ def parse_mini_yaml(text):
             i += 1
             if v is None or not v.strip():
                 if i < len(rows) and rows[i][0] > indent:
-                    out[k], i = block(i, rows[i][0])
+                    out[k], i = block(i, rows[i][0], depth + 1)
                 else:
                     out[k] = None
             else:
@@ -2466,6 +2485,8 @@ def lint_blueprint(bp, cfg, roster_ids, known_roles, protocol_labels):
             if k not in BP_STAGE_KEYS:
                 problems.append(f"{w}: unknown key '{k}'")
         role, actor = st.get("role"), st.get("actor")
+        if "optional" in st and not isinstance(st["optional"], bool):
+            problems.append(f"{w}: optional must be true or false (found {st['optional']!r}); words like yes/no are not booleans here")
         if (role is None) == (actor is None):
             problems.append(f"{w}: set exactly one of role or actor")
         if actor is not None and actor != "human":
@@ -2473,11 +2494,14 @@ def lint_blueprint(bp, cfg, roster_ids, known_roles, protocol_labels):
         if role is not None:
             if not role_ok(role):
                 problems.append(f"{w}: unknown role '{role}' (see `autocraft list roles`; aliases: {', '.join(ROLE_ALIASES)})")
-            elif not role_present(role) and not st.get("optional") and actor is None:
+            elif not role_present(role) and st.get("optional") is not True and actor is None:
                 warnings.append(f"{w}: role '{role}' is not in your team and the stage is not optional, so nobody owns it")
         rv = st.get("review")
-        if isinstance(role, str) and (role == "builder" or role in BUILDER_ROLES) and not isinstance(rv, dict):
+        is_builder = isinstance(role, str) and (role == "builder" or role in BUILDER_ROLES)
+        if is_builder and not isinstance(rv, dict):
             problems.append(f"{w}: a stage done by a builder needs a review (review: {{ by: reviewer, max_rounds: config, on_exceed: needs-human }})")
+        elif is_builder and rv.get("by") not in ("reviewer",) + REVIEWER_ROLES:
+            problems.append(f"{w}: the review of a builder stage needs review.by set to a reviewer role ({', '.join(('reviewer',) + REVIEWER_ROLES)}), not the builder itself or another builder (found {rv.get('by')!r}); independent review is not optional")
         if rv is not None:
             if not isinstance(rv, dict):
                 problems.append(f"{w}: review must be a mapping")
@@ -2527,8 +2551,8 @@ def lint_blueprint(bp, cfg, roster_ids, known_roles, protocol_labels):
                 problems.append(f"{w}: next must be a list of {{ to: stage }}")
             else:
                 for item in nx:
-                    if not isinstance(item, dict) or not isinstance(item.get("to"), str) or set(item) - {"to", "when"}:
-                        problems.append(f"{w}: each next entry must look like {{ to: stage }}")
+                    if not isinstance(item, dict) or not isinstance(item.get("to"), str) or set(item) - {"to", "when"} or not isinstance(item.get("when", ""), str):
+                        problems.append(f"{w}: each next entry must look like {{ to: stage }} (an optional 'when' must be text; it is a note and is not evaluated)")
                     elif item["to"] not in stages:
                         problems.append(f"{w}: next points at unknown stage '{item['to']}'")
                     else:
@@ -2536,7 +2560,7 @@ def lint_blueprint(bp, cfg, roster_ids, known_roles, protocol_labels):
                         next_only.append(item["to"])
         oa = st.get("on_anomaly")
         if oa is not None:
-            if not isinstance(oa, dict) or set(oa) - {"write", "then"} or oa.get("then") not in stages:
+            if not isinstance(oa, dict) or set(oa) - {"write", "then"} or not isinstance(oa.get("then"), str) or oa["then"] not in stages:
                 problems.append(f"{w}: on_anomaly must be {{ write: path, then: existing stage }}")
             else:
                 targets.append(oa["then"])
@@ -2619,7 +2643,9 @@ def blueprint_findings(proj):
         bp = parse_mini_yaml(path.read_text(errors="replace"))
     except BlueprintError as e:
         return [f"{rel}: {e}"], [], True
-    except (OSError, RecursionError) as e:
+    except RecursionError:
+        return [f"{rel}: nested too deeply to read; flatten the structure"], [], True
+    except OSError as e:
         return [f"{rel}: could not read it ({type(e).__name__})"], [], True
     cfg = read_config(proj)
     cfg["_proj"] = str(proj)
@@ -2635,7 +2661,9 @@ def blueprint_findings(proj):
     labels = set(re.findall(r"agent:[a-z]+(?:-[a-z]+)*", pm.read_text(errors="replace"))) if pm.exists() else None
     try:
         problems, warnings = lint_blueprint(bp, cfg, {r["id"] for r in roster}, known, labels)
-    except (TypeError, AttributeError, KeyError, ValueError, RecursionError) as e:  # a malformed shape must be a finding, never a traceback
+    except RecursionError:
+        return [f"{rel}: nested too deeply to check; flatten the structure"], [], True
+    except (TypeError, AttributeError, KeyError, ValueError) as e:  # a malformed shape must be a finding, never a traceback
         return [f"{rel}: the structure is not valid ({type(e).__name__}); compare it with templates/blueprint/blueprint.yaml"], [], True
     return [f"{rel}: {p}" for p in problems], [f"{rel}: {w}" for w in warnings], True
 
