@@ -1,0 +1,93 @@
+# The default workflow as data (opt-in). Copy with: autocraft blueprint init
+# Then edit it and check it with: autocraft doctor   (or: autocraft blueprint check)
+#
+# docs/protocol.md stays the policy. This file describes the same flow so it can be checked.
+# It can tighten the protocol, never loosen it: the release stage is human-only, review loops
+# escalate to a human, and the gates the protocol requires cannot be dropped.
+#
+# Format: a small YAML subset (comments, key: value, nested blocks, "- " lists, inline { } and [ ]).
+# Quote any text that contains a colon.
+#
+# role / review.by: a role id from `autocraft list roles`, or an alias:
+#   builder  = any developer role in your team        reviewer = pr-reviewer or qa-engineer
+# optional: true  = the stage is skipped when your team has no such role (lean teams collapse stages). Must be true or false.
+# next: [{ to: stage }]; an entry may add when: "text", a note that is checked as text and never evaluated.
+# A stage done by a builder needs review.by set to a reviewer role (reviewer, pr-reviewer or qa-engineer).
+# Not supported (doctor says where): --- markers, anchors and tags (&x *x !x), | and > text, a list at the same indent as its key.
+# gate.human.when.autonomy_level = at which autonomy levels (config.yml) a human approves this stage.
+# review.max_rounds = a number, or "config" to use max_review_rounds from config.yml.
+# labels = the PR state labels (docs/protocol.md section 4, written by hand) that belong to the stage.
+schema: autocraft-blueprint/v0
+name: default
+start: spec
+
+stages:
+  spec:
+    role: requirements-analyst
+    optional: true
+    reads: [docs/intent/*.md]
+    writes: [docs/specs/*.md]
+    exit: "every story has testable acceptance criteria; open questions answered or assumed"
+    gate: { human: { when: { autonomy_level: [1] } } }
+    next:
+      - { to: ux-design }
+
+  ux-design:
+    role: ux-designer
+    optional: true
+    reads: [docs/specs/*.md]
+    writes: [docs/design/**]
+    exit: "every story maps to screens and states"
+    next:
+      - { to: architecture }
+
+  architecture:
+    role: architect
+    optional: true
+    review: { by: principal-engineer, max_rounds: config, on_exceed: needs-human }
+    reads: [docs/specs/*.md]
+    writes: [docs/architecture/**, docs/adr/*.md]
+    exit: "status.md is APPROVED with 0 open BLOCKER or MAJOR"
+    gate: { human: { when: { autonomy_level: [1, 2] } } }
+    next:
+      - { to: onboarding }
+
+  onboarding:
+    role: repo-onboarder
+    optional: true
+    writes: [docs/onboarding-report.md]
+    exit: "no failed check; every control read back"
+    gate: { human: { when: { autonomy_level: [1] } } }
+    next:
+      - { to: build }
+
+  build:
+    role: builder
+    review: { by: reviewer, max_rounds: config, on_exceed: needs-human }
+    writes: [".autocraft/work/*/plan.md"]
+    exit: "reviewer VERDICT: APPROVED and CI green on the latest commit"
+    labels: [agent:ready, agent:in-progress, agent:needs-review, agent:changes-requested, agent:approved]
+    next:
+      - { to: pre-release }
+
+  pre-release:
+    role: release-gatekeeper
+    optional: true
+    review: { max_rounds: config, on_exceed: needs-human }
+    exit: "release checklist all done or not applicable"
+    labels: [agent:release-ready]
+    next:
+      - { to: release }
+
+  release:
+    actor: human
+    exit: "merged to the default branch and deployed"
+    next:
+      - { to: operate }
+
+  operate:
+    role: security-auditor
+    optional: true
+    exit: "ongoing"
+    on_anomaly: { write: "docs/intent/incident-*.md", then: spec }
+    end: true
