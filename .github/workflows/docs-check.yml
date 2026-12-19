@@ -1,0 +1,32 @@
+name: docs
+# Documentation is part of every change (CONTRIBUTING.md). A pull request that changes the framework must change the docs and say so.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+# Edited and labeled events can arrive in quick succession; only the newest run for a pull request counts, so a stale run cannot finish last
+# and leave a red check. (GitHub does not start pull_request workflows on a PR with merge conflicts: the check is then absent, not failing.)
+concurrency:
+  group: docs-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  docs:
+    name: docs updated
+    if: github.event.pull_request.user.type != 'Bot'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.12" }
+      - name: Docs travel with the change
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          NO_DOCS: ${{ contains(github.event.pull_request.labels.*.name, 'docs-not-needed') }}
+          BASE: origin/${{ github.base_ref }}
+        run: |
+          printf '%s' "$PR_BODY" > "$RUNNER_TEMP/pr-body.md"
+          args=(--base "$BASE" --pr-body-file "$RUNNER_TEMP/pr-body.md")
+          if [ "$NO_DOCS" = "true" ]; then args+=(--na); fi
+          python3 scripts/check_docs.py "${args[@]}"

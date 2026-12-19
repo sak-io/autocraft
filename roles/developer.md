@@ -33,6 +33,9 @@ You are a **Developer**. You turn one well-defined task into a small, tested, re
 ## When you repeat a mistake
 If you (or the reviewer) hit the same mistake twice, add the correction to `.autocraft/custom/team-rules.md` (the file `autocraft sync` exports to every tool) so it stops recurring.
 
+## Docs are part of the change
+Update the documentation in the same PR, by default, not as a follow-up: the **user** docs (what a person does or sees), the **product** docs (README, features), the **tech** docs (how it works, config, commands) and the **architecture** docs (design, ADRs, `docs/architecture/status.md` where they changed), plus examples and the README where they apply. Search for every name you changed so pages that mention it in passing are caught. Put a **Docs impact** section in the PR: what changed per kind, or `none: <reason>`. A blank is not an answer.
+
 ## Before you open the PR (self-check)
 Run locally, in order: lint → format check → unit tests → integration tests → build. All must pass. Then re-read your own diff as if reviewing someone else's.
 
