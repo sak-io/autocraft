@@ -86,7 +86,7 @@ Example `team-rules.md` (plain English is the interface):
 ```
 After any edit: `autocraft sync && autocraft doctor`. Generated files are overwritten (and flagged if hand-edited), so changes belong in `custom/`.
 
-**Want the workflow itself checked?** Run `autocraft blueprint init` to opt in to `.autocraft/blueprint.yaml`, a file that lists the stages, who does each, the human gates and the review limits. `autocraft doctor` then verifies it (release stays human-only, review loops escalate, no stage is a dead end). It is yours to edit, `sync` never overwrites it, and it can tighten the protocol but never loosen it. See [the blueprint](../../reference/blueprint.md).
+**Want the workflow itself checked?** Run `autocraft blueprint init` to opt in to `.autocraft/blueprint.yaml`, a file that lists the stages, who does each, the human gates and the review limits. `autocraft doctor` then verifies it (release stays human-only, a builder's work is reviewed by a reviewer role, review loops escalate, no stage is a dead end). It is yours to edit, `sync` never overwrites it, and it can tighten the protocol but never loosen it. See [the blueprint](../../reference/blueprint.md).
 
 ## What the loop actually enforces
 

@@ -28,10 +28,10 @@ Problems (exit code 1):
 | Every `review` has `on_exceed: needs-human` | Review loops escalate; they do not run forever |
 | `review.max_rounds` is a number no larger than `max_review_rounds`, or `config` | A blueprint can tighten, not loosen |
 | The stages `spec`, `architecture` and `onboarding` exist (mark them `optional: true` if your team has no such role), and the gates the protocol requires stay on them: spec at level 1, architecture at levels 1 and 2, onboarding at level 1. A stage run by `requirements-analyst`, `architect` or `repo-onboarder` needs the same gate, so renaming does not dodge it | Protocol section 6 |
-| A stage done by a builder has a `review` | Independent review is not optional |
+| A stage done by a builder (`builder`, or a developer role) has a `review` whose `by` is a reviewer role: `reviewer`, `pr-reviewer` or `qa-engineer`. A missing `by`, `by: developer` or any other builder fails | Independent review is not optional: the author never reviews its own work |
 | Every `next` and `on_anomaly.then` names a real stage; every stage is reachable from `start` and can lead to `release` (stages after the release are exempt); a stage with no way forward is marked `end: true` | No dead ends, orphans or loops with no way out |
 | Roles are real (`autocraft list roles`, your custom roles, or the aliases below) | Catches typos |
-| No unknown keys; `schema` is `autocraft-blueprint/v0`; the file parses | Catches typos |
+| No unknown keys; `schema` is `autocraft-blueprint/v0`; `optional` and `end` are real booleans (`true` or `false`, not `yes`, `no` or `"false"`); the file parses | Catches typos, and a stage that is silently optional because of a text value |
 | A stage's `labels` exist in the protocol's PR state machine | Cross-check |
 
 Warnings (exit code stays 0):
@@ -41,7 +41,18 @@ Warnings (exit code stays 0):
 
 ## Format
 
-A small YAML subset, parsed with the standard library only: comments, `key: value`, nested blocks, `- ` lists and inline `{ }` and `[ ]`. Quote text that contains a colon. Anything else is reported with its line number rather than guessed at: block mappings inside list items (write `- { to: stage }`), nesting deeper than 20 levels, and so on. A malformed file is reported as a problem; it never crashes `doctor`.
+A small YAML subset, parsed with the standard library only: comments, `key: value`, nested blocks, `- ` lists and inline `{ }` and `[ ]`. Quote text that contains a colon.
+
+What is **not** supported, and reported with its line number:
+
+- block mappings inside list items (write `- { to: stage }`);
+- a list at the same indent as its key (indent the `- ` lines under the key);
+- document markers (`---` and `...`);
+- anchors, aliases and tags (`&x`, `*x`, `!tag`), and block text (`|` and `>`);
+- unquoted text that contains a colon (`{x: 1 y: 2}`), a list on the same line as its key (`a: - x`), and empty items between commas (`[a,,b]`);
+- tabs for indentation, duplicate keys, and nesting deeper than 20 levels (blocks and inline values both).
+
+The parser reads some inputs more loosely than full YAML (for example, plain text values are kept as text, and only `true` and `false` become booleans). It does not check meaning, so `doctor` does. A malformed file is reported as a problem with a message rather than a stack trace, including a structure that is too deeply nested to read. If you hit a case that is accepted but should not be, or crashes `doctor`, that is a bug.
 
 ```yaml
 schema: autocraft-blueprint/v0
@@ -62,11 +73,11 @@ stages:
 |---|---|
 | `role` | A role id, or `builder` (any developer role in your team) or `reviewer` (`pr-reviewer` or `qa-engineer`) |
 | `actor` | Only `human`. Set exactly one of `role` or `actor` |
-| `optional` | `true`: the stage is skipped when your team has no such role. This is how lean teams collapse stages |
+| `optional` | `true` or `false` (a real boolean; `yes`, `no` and `"false"` are rejected). `true`: the stage is skipped when your team has no such role. This is how lean teams collapse stages |
 | `reads`, `writes`, `exit` | The artifacts the stage consumes and produces, and its exit condition (documentation for now) |
 | `gate` | `{ human: true }` or `{ human: { when: { autonomy_level: [1, 2] } } }` |
-| `review` | `{ by, max_rounds, on_exceed: needs-human }` |
-| `next` | A list of `{ to: stage }` |
+| `review` | `{ by, max_rounds, on_exceed: needs-human }`. On a builder stage `by` is required and must be a reviewer role |
+| `next` | A list of `{ to: stage }`. An entry may also carry `when: "text"`, a note for people and for a future exporter. `doctor` checks that it is text and does not evaluate it, so it never changes the flow |
 | `on_anomaly` | `{ write: path, then: stage }`: where an incident re-enters the flow |
 | `labels` | The PR state labels that belong to the stage |
 | `end` | `true` on the final stage |

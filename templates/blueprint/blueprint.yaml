@@ -10,7 +10,10 @@
 #
 # role / review.by: a role id from `autocraft list roles`, or an alias:
 #   builder  = any developer role in your team        reviewer = pr-reviewer or qa-engineer
-# optional: true  = the stage is skipped when your team has no such role (lean teams collapse stages).
+# optional: true  = the stage is skipped when your team has no such role (lean teams collapse stages). Must be true or false.
+# next: [{ to: stage }]; an entry may add when: "text", a note that is checked as text and never evaluated.
+# A stage done by a builder needs review.by set to a reviewer role (reviewer, pr-reviewer or qa-engineer).
+# Not supported (doctor says where): --- markers, anchors and tags (&x *x !x), | and > text, a list at the same indent as its key.
 # gate.human.when.autonomy_level = at which autonomy levels (config.yml) a human approves this stage.
 # review.max_rounds = a number, or "config" to use max_review_rounds from config.yml.
 # labels = the PR state labels (docs/protocol.md section 4, written by hand) that belong to the stage.

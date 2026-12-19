@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1291,6 +1292,186 @@ class BlueprintTests(TempCase):
         with self.assertRaises(err) as cm:
             parse("a:\n  - to: x\n")
         self.assertIn("write it inline", str(cm.exception))
+
+
+    # --- found in review of #32: every hard rule must have a test that fails when the rule is deleted ---
+    def lint(self, proj):
+        """in-process (problems, warnings) for the project's blueprint; faster than a subprocess per case"""
+        ns = runpy.run_path(CLI, run_name="autocraft_blueprint_lint")
+        return ns["blueprint_findings"](proj)
+
+    def assert_one_problem(self, proj, frag):
+        problems, _, found = self.lint(proj)
+        self.assertTrue(found)
+        self.assertTrue(any(frag in x for x in problems), f"expected a problem containing {frag!r}, got {problems}")
+        return problems
+
+    def test_every_hard_rule_is_enforced(self):
+        proj = self.opted_in()
+        pristine = (proj / self.BP).read_text()
+        self.assertEqual(self.lint(proj)[0], [])
+        cases = [  # (what the rule is, text to find, replacement, problem fragment)
+            ("schema", "schema: autocraft-blueprint/v0", "schema: autocraft-blueprint/v1", "schema must be"),
+            ("unknown top-level key", "name: default\n", "name: default\ncolour: red\n", "unknown top-level key 'colour'"),
+            ("role and actor are exclusive", "    role: ux-designer\n", "    role: ux-designer\n    actor: human\n", "set exactly one of role or actor"),
+            ("a stage needs a role or an actor", "    role: ux-designer\n", "", "set exactly one of role or actor"),
+            ("actor can only be human", "    role: ux-designer\n", "    actor: robot\n", "actor can only be 'human'"),
+            ("gate holds only human", "gate: { human: { when: { autonomy_level: [1] } } }\n    next:\n      - { to: ux-design }", "gate: { bot: true }\n    next:\n      - { to: ux-design }", "gate can only hold 'human'"),
+            ("gate.human is true or a mapping", "gate: { human: { when: { autonomy_level: [1] } } }\n    next:\n      - { to: ux-design }", "gate: { human: false }\n    next:\n      - { to: ux-design }", "gate.human must be true or a 'when' mapping"),
+            ("gate.human.when holds only autonomy_level", "when: { autonomy_level: [1] } } }\n    next:\n      - { to: ux-design }", "when: { autonomy_level: [1], other: 2 } } }\n    next:\n      - { to: ux-design }", "gate.human.when must be"),
+            ("gate levels are 1, 2 or 3", "when: { autonomy_level: [1] } } }\n    next:\n      - { to: ux-design }", "when: { autonomy_level: [4] } } }\n    next:\n      - { to: ux-design }", "gate.human.when must be"),
+            ("on_anomaly.then must be a stage", "then: spec", "then: nowhere", "on_anomaly must be"),
+            ("on_anomaly.then must be text, not a list", "then: spec", "then: [spec]", "on_anomaly must be"),
+            ("on_anomaly takes only write and then", "then: spec }", "then: spec, extra: 1 }", "on_anomaly must be"),
+            ("end is a boolean", "    end: true", "    end: \"yes\"", "end must be true or false"),
+            ("some stage must be the end", "    end: true", "    next:\n      - { to: spec }", "no stage is marked end: true"),
+            ("unknown review key", "review: { by: reviewer, max_rounds: config,", "review: { by: reviewer, speed: fast, max_rounds: config,", "unknown review key 'speed'"),
+            ("review.by must be a known role", "review: { by: reviewer, max_rounds: config,", "review: { by: wizard, max_rounds: config,", "review.by 'wizard' is not a known role"),
+            ("max_rounds is not a boolean", "review: { by: reviewer, max_rounds: config,", "review: { by: reviewer, max_rounds: true,", "max_rounds must be a number"),
+            ("max_rounds is at least 1", "review: { by: reviewer, max_rounds: config,", "review: { by: reviewer, max_rounds: 0,", "max_rounds must be a number"),
+            ("optional is a real boolean (no)", "    role: ux-designer\n    optional: true", "    role: ux-designer\n    optional: no", "optional must be true or false"),
+            ("optional is a real boolean (quoted)", "    role: ux-designer\n    optional: true", "    role: ux-designer\n    optional: \"false\"", "optional must be true or false"),
+            ("next must be a list", "    next:\n      - { to: ux-design }", "    next: ux-design", "next must be a list"),
+            ("next.when is text", "      - { to: ux-design }", "      - { to: ux-design, when: [a] }", "each next entry"),
+            ("labels is a list", "labels: [agent:release-ready]", "labels: agent:release-ready", "labels must be a list"),
+        ]
+        for what, old, new_, frag in cases:
+            with self.subTest(rule=what):
+                (proj / self.BP).write_text(pristine)
+                self.edit(proj, old, new_)
+                self.assert_one_problem(proj, frag)
+
+    def test_independent_review_is_enforced_for_builder_stages(self):
+        proj = self.opted_in()
+        review = "review: { by: reviewer, max_rounds: config, on_exceed: needs-human }"
+        pristine = (proj / self.BP).read_text()
+        bad = {"by: developer": "review: { by: developer, max_rounds: config, on_exceed: needs-human }",
+               "by: builder (the alias for the builders)": "review: { by: builder, max_rounds: config, on_exceed: needs-human }",
+               "another builder": "review: { by: backend-developer, max_rounds: config, on_exceed: needs-human }",
+               "no by": "review: { max_rounds: config, on_exceed: needs-human }",
+               "a non-reviewer role": "review: { by: ux-designer, max_rounds: config, on_exceed: needs-human }"}
+        for what, text in bad.items():
+            with self.subTest(what=what):
+                (proj / self.BP).write_text(pristine)
+                self.edit(proj, review, text)
+                self.assert_one_problem(proj, "needs review.by set to a reviewer role")
+        for by in ("reviewer", "pr-reviewer", "qa-engineer"):
+            with self.subTest(by=by):
+                (proj / self.BP).write_text(pristine)
+                self.edit(proj, review, review.replace("by: reviewer", f"by: {by}"))
+                self.assertEqual(self.lint(proj)[0], [])
+        (proj / self.BP).write_text(pristine)  # a concrete builder role is held to the same rule
+        self.edit(proj, "    role: builder", "    role: developer")
+        self.assertEqual(self.lint(proj)[0], [])
+        self.edit(proj, review, review.replace("by: reviewer", "by: developer"))
+        self.assert_one_problem(proj, "needs review.by set to a reviewer role")
+        d = cli(proj, "doctor", ".")  # and through the CLI, as a user would meet it
+        self.assertEqual(d.returncode, 1, d.out)
+        self.assertIn("independent review is not optional", d.out)
+
+    def test_a_malformed_on_anomaly_list_does_not_hide_other_findings(self):
+        proj = self.opted_in()
+        self.edit(proj, "then: spec", "then: [a]")
+        self.edit(proj, "    role: ux-designer", "    role: wizard")
+        problems = self.assert_one_problem(proj, "on_anomaly must be")
+        self.assertTrue(any("unknown role 'wizard'" in x for x in problems), problems)
+        self.assertFalse(any("TypeError" in x for x in problems), problems)
+
+    def test_custom_roles_count_as_known_roles(self):
+        proj = self.opted_in()
+        self.edit(proj, "    role: ux-designer", "    role: house-designer")
+        self.assert_one_problem(proj, "unknown role 'house-designer'")
+        roles = proj / ".autocraft" / "custom" / "roles"
+        roles.mkdir(parents=True, exist_ok=True)
+        (roles / "house-designer.md").write_text("---\nid: house-designer\ntitle: House designer\ncategory: design\nabilities: [read]\ndescription: x\n---\nDo it.\n")
+        problems, _, _ = self.lint(proj)
+        self.assertEqual([x for x in problems if "house-designer" in x], [])
+        d = cli(proj, "doctor", ".")
+        self.assertNotIn("Traceback", d.out + d.err)
+        self.assertNotIn("unknown role 'house-designer'", d.out)
+
+    def test_the_meta_only_setup_team_does_not_crash_the_blueprint_check(self):
+        proj = new_repo(self.tmp)
+        cli(proj, "init", ".", "--tool", "claude-code", "--team", "setup", check=True)
+        cli(proj, "blueprint", "init", ".", check=True)
+        d = cli(proj, "doctor", ".")
+        self.assertEqual(d.returncode, 0, d.out + d.err)
+        self.assertNotIn("Traceback", d.out + d.err)
+        self.assertIn("'build': role 'builder' is not in your team", d.out)  # nobody owns the build stage: a warning, not a failure
+        self.assertIn("blueprint: OK", cli(proj, "blueprint", "check", ".").out)
+        # a roster that cannot be resolved (here a bogus roles_add) falls back to an empty team instead of exiting
+        cfg = proj / ".autocraft" / "config.yml"
+        cfg.write_text(cfg.read_text().replace("roles_add: []", "roles_add: [no-such-role]"))
+        problems, warnings, found = self.lint(proj)
+        self.assertTrue(found)
+        self.assertEqual(problems, [])
+        self.assertTrue(any("nobody owns it" in w for w in warnings), warnings)
+
+    def test_an_unreadable_deeply_nested_file_says_so(self):
+        proj = self.opted_in()
+        ns = runpy.run_path(CLI, run_name="autocraft_blueprint_deep")
+        deep = "".join(" " * i + "k:\n" for i in range(40)) + " " * 40 + "v: 1\n"
+        with self.assertRaises(ns["BlueprintError"]) as cm:
+            ns["parse_mini_yaml"](deep)
+        self.assertIn("nested more than 20 levels", str(cm.exception))
+        (proj / self.BP).write_text(deep)
+        d = cli(proj, "doctor", ".")
+        self.assertEqual(d.returncode, 1)
+        self.assertIn("nested more than 20 levels", d.out)
+        # and if Python's own recursion limit is hit first, it is reported as nesting, not as an unreadable file
+        def boom(text):
+            raise RecursionError()
+        with unittest.mock.patch.dict(ns["blueprint_findings"].__globals__, {"parse_mini_yaml": boom}):
+            problems, _, found = ns["blueprint_findings"](proj)
+        self.assertTrue(found)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("nested too deeply", problems[0])
+        self.assertNotIn("could not read", problems[0])
+
+    def test_parser_rejects_what_it_would_otherwise_guess(self):
+        ns = runpy.run_path(CLI, run_name="autocraft_blueprint_strict")
+        parse, err = ns["parse_mini_yaml"], ns["BlueprintError"]
+        cases = [
+            ("a: { x: 1 y: 2 }\n", "contains a colon"),
+            ("a: [a,,b]\n", "empty item"),
+            ("a: [,]\n", "empty item"),
+            ("a: { x: 1, , y: 2 }\n", "empty item"),
+            ("a: &x 1\n", "anchors"),
+            ("a: *x\n", "anchors"),
+            ("a: !tag x\n", "tags"),
+            ("a: [&x 1]\n", "anchors"),
+            ("a: |\n  text\n", "block text"),
+            ("a: >\n  text\n", "block text"),
+            ("a: - x\n", "same line as its key"),
+            ("a: b: c\n", "contains a colon"),
+            ("a:\n- x\n", "indent list items under their key"),
+            ("a:\n  next:\n  - { to: x }\n", "indent list items under their key"),
+            ("---\na: 1\n", "document markers"),
+            ("a: 1\n...\n", "document markers"),
+            ("a: { x: 1, x: 2 }\n", "duplicate key 'x'"),
+        ]
+        for text, frag in cases:
+            with self.subTest(text=text):
+                with self.assertRaises(err) as cm:
+                    parse(text)
+                self.assertIn(frag, str(cm.exception))
+                self.assertRegex(str(cm.exception), r"^line \d+: ")
+        # things that must keep working
+        self.assertEqual(parse("a: [x, y,]\nb: { p: 1, }\nc: 'q: r'\nd: http://example.com/x\ne: 'a, b'\n"),
+                         {"a": ["x", "y"], "b": {"p": 1}, "c": "q: r", "d": "http://example.com/x", "e": "a, b"})
+        self.assertEqual(parse("a: '*.md'\nb: \"&x\"\nc: [docs/*.md]\n"), {"a": "*.md", "b": "&x", "c": ["docs/*.md"]})
+
+    def test_next_when_is_a_note_and_is_not_evaluated(self):
+        proj = self.opted_in()
+        self.edit(proj, "      - { to: ux-design }", "      - { to: ux-design, when: \"spec approved\" }")
+        self.assertEqual(self.lint(proj)[0], [])
+
+    def test_optional_must_be_a_real_boolean_through_doctor(self):
+        proj = self.opted_in()
+        self.edit(proj, "    role: ux-designer\n    optional: true", "    role: ux-designer\n    optional: no")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1, d.out)
+        self.assertTrue(any("optional must be true or false" in x for x in probs), d.out)
 
 
 if __name__ == "__main__":
