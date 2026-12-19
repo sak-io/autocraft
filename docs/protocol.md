@@ -13,6 +13,7 @@ The rules that let separate agents work as one team. Every agent definition foll
 | Live status board | `docs/STATUS.md` |
 | Code review state | PR comments + `agent:*` labels |
 | Knobs | `.autocraft/config.yml` |
+| Workflow blueprint (opt-in) | `.autocraft/blueprint.yaml` (section 17) |
 | Intent, task plans | `docs/intent/*.md`, `.autocraft/work/<task>/plan.md` (section 17) |
 
 ## 2. Handoff block
@@ -77,7 +78,7 @@ Agents never go below "human merges", at any level.
 
 ## 7. Definitions
 **Definition of Ready (task):** clear acceptance criteria · dependencies merged · test expectations stated · small enough for one PR.
-**Definition of Done (PR):** acceptance criteria met · unit + integration tests added and passing · CI green on latest commit · reviewer `VERDICT: APPROVED` · pre-release check passed · docs/changelog updated · human merged.
+**Definition of Done (PR):** acceptance criteria met · unit + integration tests added and passing · CI green on latest commit · reviewer `VERDICT: APPROVED` · pre-release check passed · **docs updated by default** (user, product, tech and architecture docs, plus examples and the README where they apply; or an explicit `Docs impact: none: <reason>` in the PR) · changelog updated · human merged.
 
 ## 8. Parallelism
 Run multiple developers only on independent tasks (see `Depends on` in the work breakdown) touching different files, each in its own branch/worktree. Cap: `max_parallel_developers`.
@@ -175,3 +176,4 @@ Rules:
 - **Evals protect the configuration.** The rules, roles, instruction files and hooks steer the agent, so changes to them are regression-tested like code: keep 20 to 50 real tasks with acceptance checks (`.autocraft/templates/evals`), run them on a schedule and on any such change, gate the merge on the pass rate, and add one eval per production incident.
 - **Operate is deterministic first.** Detection of an anomaly is a plain script comparing a metric to a baseline (`.autocraft/templates/operate/bands.yaml`), with no model in it. A model is invoked after a band is breached; the tier decides whether it only logs, only reads and diagnoses, or may propose a pull request or run a pre-approved runbook. The finding is written as an intent (`.autocraft/templates/intent/incident-intent.md`) and re-enters the chain.
 - **Measure the chain from git.** `autocraft metrics` reports intent-to-spec time, spec rework after planning started, branch commits and time to merge, and corrections to the team rules, so the process is tuned with data.
+- **The workflow can be written down as data (opt-in).** `autocraft blueprint init` writes `.autocraft/blueprint.yaml`, which describes the stages, who does each, the human gates and the review limits. `autocraft doctor` checks it: release stays human-only, nothing reaches the end without it, a builder stage is reviewed by a reviewer role (never by itself), review loops escalate to a human and never exceed `max_review_rounds`, and the gates in section 6 stay. It can tighten this protocol, never loosen it, and this protocol stays the policy. See `docs/reference/blueprint.md`.
