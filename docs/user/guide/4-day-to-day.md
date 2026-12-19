@@ -12,6 +12,7 @@
 | Check a change before release | `/release-check` |
 | Get a big change ready for a human to review | `autocraft review-map`, then `/review-guide` if it recommends one ([details](../../reference/reviewing-large-prs.md)) |
 | Check security | `/security-scan` |
+| Check my setup (and my workflow, if I opted in to the [blueprint](../../reference/blueprint.md)) | `autocraft doctor` |
 | Understand anything (a file, a comment, an error, a word) | `/explain <it>` |
 | Change my team | `/customize-team` |
 | Set up a team from scratch | `/build-my-team` |

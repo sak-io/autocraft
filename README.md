@@ -179,6 +179,7 @@ Levels, from light to heavy: config knobs → team rules → per-role rules → 
 | `autocraft pointer [DIR] --sources …` | write the `CLAUDE.md` pointer for a documents-first kickoff |
 | `autocraft github [DIR] --lang …` | add CI, security scanning and GitHub templates |
 | `autocraft doctor [DIR]` | check config, manifest, drift, sources, the `.gitattributes` generated-file block, and lint handoffs, `plan.md` and intent files |
+| `autocraft blueprint init` or `check` `[DIR]` | opt in to a checkable description of the workflow (`.autocraft/blueprint.yaml`); `doctor` then verifies it |
 | `autocraft metrics [DIR] [--json]` | intent-to-spec time, requirements rework, merge stats and rule corrections, read from git history |
 | `autocraft init\|sync … --commit` | commit the autocraft-owned files as ONE dedicated commit (`init --no-gitattributes` opts out of the generated-file markers) |
 | `autocraft init … --token-saver` · `--token-mode lean` | spend fewer tokens without changing the quality gates: mid-tier models for reviewer, QA, auditor and analyst, 2 review rounds, 2 parallel developers, work from briefs and short reports; an explicit `--role-model` still wins ([protocol §15](docs/protocol.md)) |
@@ -209,7 +210,7 @@ All documents are indexed in [docs/README.md](docs/README.md): `docs/user/` for 
 | Engineers | [For software engineers](docs/user/guide/6-for-software-engineers.md) · [Protocol](docs/protocol.md) · [Orchestration patterns](docs/reference/orchestration-patterns.md) · [Customizing](docs/reference/customizing.md) |
 | Claude app users | [Kick off from your own documents](docs/user/kickoff-existing-docs.md) · [Claude app](docs/reference/tools/claude-app.md) · [Bootstrap prompt](docs/user/bootstrap-prompt.md) |
 | Big pull requests | [Reviewing large PRs](docs/reference/reviewing-large-prs.md) — generated-file markers, the separate install commit, `review-map`, the reviewer's guide, the split offer |
-| Safety and cost | [Guardrails](docs/reference/guardrails.md) · [AI-native SDLC mapping](docs/reference/ai-native-sdlc.md) · [Lean orchestration](docs/reference/lean-orchestration.md) · [Lean vs thorough](docs/reference/lean-vs-thorough.md) |
+| Safety and cost | [Guardrails](docs/reference/guardrails.md) · [AI-native SDLC mapping](docs/reference/ai-native-sdlc.md) · [Contributing and the docs rule](CONTRIBUTING.md) · [Workflow blueprint](docs/reference/blueprint.md) · [Software factory alignment](docs/reference/software-factory.md) · [Lean orchestration](docs/reference/lean-orchestration.md) · [Lean vs thorough](docs/reference/lean-vs-thorough.md) |
 | Concepts | [Lifecycle](docs/reference/lifecycle.md) · [Archetypes & recipes](archetypes/README.md) · [Capabilities](capabilities/README.md) |
 
 ## Examples
