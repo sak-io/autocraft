@@ -16,6 +16,8 @@ These phases are the same in every tool. A *team* decides which roles are presen
 
 Optional front door: an owner can write `docs/intent/<name>.md` (`templates/intent/intent.md`) before phase 1. Each stage commits an artifact the next one reads; see [AI-native SDLC](ai-native-sdlc.md). `autocraft doctor` lints the intent, plan and handoff files, and `autocraft metrics` reads the chain's timings from git.
 
+The phases above can also be written down as a checkable file: see the opt-in [workflow blueprint](blueprint.md).
+
 ## Quality gates in detail
 
 **Architecture gate** – traceable to requirements, simplest design that works, threat model is real, testing strategy concrete, tasks small and ordered.

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1056,6 +1057,421 @@ two
             write(repo, ".autocraft/config.yml", "review_guide_path: docs/other.md\n")
             self.assertEqual(status()["guide_status"], "current")  # configurable path
             self.assertEqual(status()["guide_path"], "docs/other.md")
+
+
+class BlueprintTests(TempCase):
+    """The opt-in workflow blueprint: a stdlib mini-YAML parser, `blueprint init/check` and the doctor rules."""
+    BP = ".autocraft/blueprint.yaml"
+
+    def project(self, team="starter"):
+        proj = new_repo(self.tmp)
+        cli(proj, "init", ".", "--tool", "claude-code", "--team", team, check=True)
+        return proj
+
+    def opted_in(self, team="starter"):
+        proj = self.project(team)
+        cli(proj, "blueprint", "init", ".", check=True)
+        return proj
+
+    def edit(self, proj, old, new):
+        p = proj / self.BP
+        t = p.read_text()
+        self.assertIn(old, t)
+        p.write_text(t.replace(old, new, 1))
+
+    def problems(self, proj):
+        d = cli(proj, "doctor", ".")
+        return d, [l for l in d.out.splitlines() if l.startswith("PROBLEM")]
+
+    def test_not_opted_in_means_no_change(self):
+        proj = self.project()
+        d = cli(proj, "doctor", ".")
+        self.assertEqual(d.returncode, 0)
+        self.assertNotIn("blueprint", d.out)
+        c = cli(proj, "blueprint", "check", ".")
+        self.assertEqual(c.returncode, 1)
+        self.assertIn("blueprint init", c.out + c.err)
+
+    def test_init_is_opt_in_and_never_overwrites(self):
+        proj = self.opted_in()
+        self.assertTrue((proj / self.BP).exists())
+        (proj / self.BP).write_text((proj / self.BP).read_text() + "# mine\n")
+        again = cli(proj, "blueprint", "init", ".")
+        self.assertEqual(again.returncode, 0)
+        self.assertIn("already exists", again.out)
+        self.assertIn("# mine", (proj / self.BP).read_text())
+
+    def test_blueprint_is_user_owned_not_generated(self):
+        proj = self.opted_in()
+        git(proj, "add", "-A")
+        before = (proj / self.BP).read_text()
+        for _ in range(2):  # sync twice: idempotent, and it never touches the file
+            cli(proj, "sync", ".", check=True)
+        self.assertEqual((proj / self.BP).read_text(), before)
+        self.assertNotIn("blueprint.yaml", json.loads((proj / ".autocraft" / "manifest.json").read_text()))
+        ga = (proj / ".gitattributes").read_text() if (proj / ".gitattributes").exists() else ""
+        self.assertNotIn("blueprint.yaml", ga)
+
+    def test_default_blueprint_passes_for_lean_and_full_teams(self):
+        for team in ("starter", "web-product"):
+            with self.subTest(team=team):
+                shutil.rmtree(self.tmp, ignore_errors=True)
+                self.tmp.mkdir(parents=True)
+                proj = self.opted_in(team)
+                d, probs = self.problems(proj)
+                self.assertEqual(d.returncode, 0, d.out)
+                self.assertEqual(probs, [])
+                self.assertNotIn("nobody owns it", d.out)  # optional stages are skipped, not flagged
+                self.assertIn("blueprint: OK", cli(proj, "blueprint", "check", ".").out)
+
+    def test_release_must_be_human_only(self):
+        proj = self.opted_in()
+        self.edit(proj, "  release:\n    actor: human", "  release:\n    role: release-gatekeeper")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1)
+        self.assertTrue(any("release" in x and "actor: human" in x for x in probs), d.out)
+
+    def test_nothing_may_reach_the_end_without_the_human_release(self):
+        proj = self.opted_in()
+        self.edit(proj, "    next:\n      - { to: release }", "    next:\n      - { to: operate }")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1)
+        self.assertTrue(any("without passing the human release" in x for x in probs), d.out)
+
+    def test_review_rounds_can_tighten_but_not_loosen(self):
+        proj = self.opted_in()
+        self.edit(proj, "    review: { by: reviewer, max_rounds: config, on_exceed: needs-human }",
+                  "    review: { by: reviewer, max_rounds: 2, on_exceed: needs-human }")
+        self.assertEqual(self.problems(proj)[0].returncode, 0)  # config default is 3
+        self.edit(proj, "max_rounds: 2", "max_rounds: 9")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1)
+        self.assertTrue(any("more than max_review_rounds (3)" in x for x in probs), d.out)
+
+    def test_review_loops_must_escalate_to_a_human(self):
+        proj = self.opted_in()
+        self.edit(proj, "on_exceed: needs-human }\n    writes: [\".autocraft", "on_exceed: keep-going }\n    writes: [\".autocraft")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("on_exceed must be 'needs-human'" in x for x in probs), d.out)
+
+    def test_required_gates_cannot_be_dropped(self):
+        proj = self.opted_in()
+        self.edit(proj, "    gate: { human: { when: { autonomy_level: [1, 2] } } }\n", "")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1)
+        self.assertTrue(any("weakens it" in x and "architecture" in x for x in probs), d.out)
+
+    def test_extra_gates_are_allowed(self):
+        proj = self.opted_in()
+        self.edit(proj, "    exit: \"reviewer VERDICT", "    gate: { human: true }\n    exit: \"reviewer VERDICT")
+        self.assertEqual(self.problems(proj)[0].returncode, 0)
+
+    def test_structure_errors_are_reported(self):
+        proj = self.opted_in()
+        self.edit(proj, "      - { to: ux-design }", "      - { to: nowhere }")
+        self.edit(proj, "    role: ux-designer", "    role: wizard")
+        self.edit(proj, "    exit: \"every story maps to screens and states\"", "    colour: red\n    exit: \"every story maps to screens and states\"")
+        d, probs = self.problems(proj)
+        text = "\n".join(probs)
+        self.assertEqual(d.returncode, 1)
+        for want in ("unknown stage 'nowhere'", "unknown role 'wizard'", "unknown key 'colour'", "'ux-design': not reachable"):
+            self.assertIn(want, text)
+
+    def test_a_dead_end_stage_is_reported(self):
+        proj = self.opted_in()
+        self.edit(proj, "    next:\n      - { to: onboarding }\n", "")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("dead end" in x and "architecture" in x for x in probs), d.out)
+
+    def test_labels_are_cross_checked_against_the_hand_written_protocol(self):
+        proj = self.opted_in()
+        self.edit(proj, "agent:release-ready]", "agent:shipped]")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("'agent:shipped' is not in the protocol" in x for x in probs), d.out)
+        self.assertIn("agent:release-ready belong to no stage", d.out)  # drift the other way is a warning
+
+    def test_a_stage_nobody_owns_is_a_warning_not_a_failure(self):
+        proj = self.opted_in()
+        self.edit(proj, "    role: builder", "    role: release-gatekeeper")  # not in the lean team, and build is not optional
+        d = cli(proj, "doctor", ".")
+        self.assertEqual(d.returncode, 0, d.out)
+        self.assertIn("'release-gatekeeper' is not in your team", d.out)
+
+    def test_yaml_subset_parser_errors_name_the_line(self):
+        ns = runpy.run_path(CLI, run_name="autocraft_blueprint_test")
+        parse, err = ns["parse_mini_yaml"], ns["BlueprintError"]
+        ok = parse("a: 1\nb:\n  - { x: [1, 2], y: 'q: r' }  # c\n  - z\nc: true\n")
+        self.assertEqual(ok, {"a": 1, "b": [{"x": [1, 2], "y": "q: r"}, "z"], "c": True})
+        for bad, frag in (("a: 1\na: 2\n", "duplicate key"), ("a:\n\tb: 1\n", "tabs"), ("a: { x: 1\n", "missing '}'"),
+                          ("a: 'open\n", "unterminated"), ("just text\n", "line 1")):
+            with self.assertRaises(err) as cm:
+                parse(bad)
+            self.assertIn(frag, str(cm.exception))
+
+    def test_a_broken_file_is_a_problem_not_a_crash(self):
+        proj = self.opted_in()
+        (proj / self.BP).write_text("schema: autocraft-blueprint/v0\nstages: [oops\n")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1)
+        self.assertTrue(any("blueprint.yaml" in x and "line 2" in x for x in probs), d.out)
+
+
+    # --- found in review: rules that could be sidestepped, and malformed files that crashed doctor ---
+    def test_a_required_gated_stage_cannot_be_deleted(self):
+        proj = self.opted_in()
+        t = (proj / self.BP).read_text()
+        i, j = t.index("  spec:\n"), t.index("  ux-design:\n")
+        (proj / self.BP).write_text(t[:i] + t[j:])
+        self.edit(proj, "start: spec", "start: ux-design")
+        self.edit(proj, "then: spec", "then: ux-design")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("stage 'spec' is required" in x for x in probs), d.out)
+
+    def test_a_required_gated_stage_cannot_dodge_its_gate_by_renaming(self):
+        proj = self.opted_in()
+        self.edit(proj, "  architecture:\n    role: architect", "  design-review:\n    role: architect")
+        self.edit(proj, "to: architecture", "to: design-review")
+        self.edit(proj, "    gate: { human: { when: { autonomy_level: [1, 2] } } }\n", "")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("design-review" in x and "weakens it" in x for x in probs), d.out)
+
+    def test_the_release_stage_cannot_be_optional_reviewed_or_the_start(self):
+        proj = self.opted_in()
+        self.edit(proj, "  release:\n    actor: human", "  release:\n    actor: human\n    optional: true")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("release" in x and "optional" in x and "not allowed" in x for x in probs), d.out)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.tmp.mkdir(parents=True)
+        proj = self.opted_in()
+        self.edit(proj, "start: spec", "start: release")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("start cannot be 'release'" in x for x in probs), d.out)
+
+    def test_malformed_shapes_are_findings_not_tracebacks(self):
+        for bad, frag in (("start: spec", "start: [a]"), ("labels: [agent:ready,", "labels: [{a: 1}, "),):
+            with self.subTest(bad=bad):
+                shutil.rmtree(self.tmp, ignore_errors=True)
+                self.tmp.mkdir(parents=True)
+                proj = self.opted_in()
+                self.edit(proj, bad, frag)
+                d = cli(proj, "doctor", ".")
+                self.assertNotIn("Traceback", d.out + d.err)
+                self.assertEqual(d.returncode, 1, d.out)
+        proj = self.opted_in()
+        (proj / self.BP).write_text("a: " + "[" * 3000 + "\n")
+        d = cli(proj, "doctor", ".")
+        self.assertNotIn("Traceback", d.out + d.err)
+        self.assertIn("deep", d.out)
+        (proj / self.BP).unlink()
+        (proj / self.BP).mkdir()
+        d = cli(proj, "doctor", ".")
+        self.assertNotIn("Traceback", d.out + d.err)
+
+    def test_boolean_gate_levels_are_rejected(self):
+        proj = self.opted_in()
+        self.edit(proj, "    gate: { human: { when: { autonomy_level: [1] } } }\n    next:\n      - { to: ux-design }", "    gate: { human: { when: { autonomy_level: [true] } } }\n    next:\n      - { to: ux-design }")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1, d.out)
+
+    def test_a_loop_with_no_way_to_release_is_reported(self):
+        proj = self.opted_in()
+        self.edit(proj, "    next:\n      - { to: pre-release }", "    next:\n      - { to: build }")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("'build'" in x and "cannot lead to the release stage" in x for x in probs), d.out)
+
+    def test_a_builder_stage_must_have_a_review(self):
+        proj = self.opted_in()
+        self.edit(proj, "    review: { by: reviewer, max_rounds: config, on_exceed: needs-human }\n    writes: [\".autocraft", "    writes: [\".autocraft")
+        d, probs = self.problems(proj)
+        self.assertTrue(any("done by a builder needs a review" in x for x in probs), d.out)
+
+    def test_parser_hints_and_byte_order_marks(self):
+        ns = runpy.run_path(CLI, run_name="autocraft_blueprint_test2")
+        parse, err = ns["parse_mini_yaml"], ns["BlueprintError"]
+        self.assertEqual(parse("\ufeffa: 1\n"), {"a": 1})
+        with self.assertRaises(err) as cm:
+            parse("a:\n  - to: x\n")
+        self.assertIn("write it inline", str(cm.exception))
+
+
+    # --- found in review of #32: every hard rule must have a test that fails when the rule is deleted ---
+    def lint(self, proj):
+        """in-process (problems, warnings) for the project's blueprint; faster than a subprocess per case"""
+        ns = runpy.run_path(CLI, run_name="autocraft_blueprint_lint")
+        return ns["blueprint_findings"](proj)
+
+    def assert_one_problem(self, proj, frag):
+        problems, _, found = self.lint(proj)
+        self.assertTrue(found)
+        self.assertTrue(any(frag in x for x in problems), f"expected a problem containing {frag!r}, got {problems}")
+        return problems
+
+    def test_every_hard_rule_is_enforced(self):
+        proj = self.opted_in()
+        pristine = (proj / self.BP).read_text()
+        self.assertEqual(self.lint(proj)[0], [])
+        cases = [  # (what the rule is, text to find, replacement, problem fragment)
+            ("schema", "schema: autocraft-blueprint/v0", "schema: autocraft-blueprint/v1", "schema must be"),
+            ("unknown top-level key", "name: default\n", "name: default\ncolour: red\n", "unknown top-level key 'colour'"),
+            ("role and actor are exclusive", "    role: ux-designer\n", "    role: ux-designer\n    actor: human\n", "set exactly one of role or actor"),
+            ("a stage needs a role or an actor", "    role: ux-designer\n", "", "set exactly one of role or actor"),
+            ("actor can only be human", "    role: ux-designer\n", "    actor: robot\n", "actor can only be 'human'"),
+            ("gate holds only human", "gate: { human: { when: { autonomy_level: [1] } } }\n    next:\n      - { to: ux-design }", "gate: { bot: true }\n    next:\n      - { to: ux-design }", "gate can only hold 'human'"),
+            ("gate.human is true or a mapping", "gate: { human: { when: { autonomy_level: [1] } } }\n    next:\n      - { to: ux-design }", "gate: { human: false }\n    next:\n      - { to: ux-design }", "gate.human must be true or a 'when' mapping"),
+            ("gate.human.when holds only autonomy_level", "when: { autonomy_level: [1] } } }\n    next:\n      - { to: ux-design }", "when: { autonomy_level: [1], other: 2 } } }\n    next:\n      - { to: ux-design }", "gate.human.when must be"),
+            ("gate levels are 1, 2 or 3", "when: { autonomy_level: [1] } } }\n    next:\n      - { to: ux-design }", "when: { autonomy_level: [4] } } }\n    next:\n      - { to: ux-design }", "gate.human.when must be"),
+            ("on_anomaly.then must be a stage", "then: spec", "then: nowhere", "on_anomaly must be"),
+            ("on_anomaly.then must be text, not a list", "then: spec", "then: [spec]", "on_anomaly must be"),
+            ("on_anomaly takes only write and then", "then: spec }", "then: spec, extra: 1 }", "on_anomaly must be"),
+            ("end is a boolean", "    end: true", "    end: \"yes\"", "end must be true or false"),
+            ("some stage must be the end", "    end: true", "    next:\n      - { to: spec }", "no stage is marked end: true"),
+            ("unknown review key", "review: { by: reviewer, max_rounds: config,", "review: { by: reviewer, speed: fast, max_rounds: config,", "unknown review key 'speed'"),
+            ("review.by must be a known role", "review: { by: reviewer, max_rounds: config,", "review: { by: wizard, max_rounds: config,", "review.by 'wizard' is not a known role"),
+            ("max_rounds is not a boolean", "review: { by: reviewer, max_rounds: config,", "review: { by: reviewer, max_rounds: true,", "max_rounds must be a number"),
+            ("max_rounds is at least 1", "review: { by: reviewer, max_rounds: config,", "review: { by: reviewer, max_rounds: 0,", "max_rounds must be a number"),
+            ("optional is a real boolean (no)", "    role: ux-designer\n    optional: true", "    role: ux-designer\n    optional: no", "optional must be true or false"),
+            ("optional is a real boolean (quoted)", "    role: ux-designer\n    optional: true", "    role: ux-designer\n    optional: \"false\"", "optional must be true or false"),
+            ("next must be a list", "    next:\n      - { to: ux-design }", "    next: ux-design", "next must be a list"),
+            ("next.when is text", "      - { to: ux-design }", "      - { to: ux-design, when: [a] }", "each next entry"),
+            ("labels is a list", "labels: [agent:release-ready]", "labels: agent:release-ready", "labels must be a list"),
+        ]
+        for what, old, new_, frag in cases:
+            with self.subTest(rule=what):
+                (proj / self.BP).write_text(pristine)
+                self.edit(proj, old, new_)
+                self.assert_one_problem(proj, frag)
+
+    def test_independent_review_is_enforced_for_builder_stages(self):
+        proj = self.opted_in()
+        review = "review: { by: reviewer, max_rounds: config, on_exceed: needs-human }"
+        pristine = (proj / self.BP).read_text()
+        bad = {"by: developer": "review: { by: developer, max_rounds: config, on_exceed: needs-human }",
+               "by: builder (the alias for the builders)": "review: { by: builder, max_rounds: config, on_exceed: needs-human }",
+               "another builder": "review: { by: backend-developer, max_rounds: config, on_exceed: needs-human }",
+               "no by": "review: { max_rounds: config, on_exceed: needs-human }",
+               "a non-reviewer role": "review: { by: ux-designer, max_rounds: config, on_exceed: needs-human }"}
+        for what, text in bad.items():
+            with self.subTest(what=what):
+                (proj / self.BP).write_text(pristine)
+                self.edit(proj, review, text)
+                self.assert_one_problem(proj, "needs review.by set to a reviewer role")
+        for by in ("reviewer", "pr-reviewer", "qa-engineer"):
+            with self.subTest(by=by):
+                (proj / self.BP).write_text(pristine)
+                self.edit(proj, review, review.replace("by: reviewer", f"by: {by}"))
+                self.assertEqual(self.lint(proj)[0], [])
+        (proj / self.BP).write_text(pristine)  # a concrete builder role is held to the same rule
+        self.edit(proj, "    role: builder", "    role: developer")
+        self.assertEqual(self.lint(proj)[0], [])
+        self.edit(proj, review, review.replace("by: reviewer", "by: developer"))
+        self.assert_one_problem(proj, "needs review.by set to a reviewer role")
+        d = cli(proj, "doctor", ".")  # and through the CLI, as a user would meet it
+        self.assertEqual(d.returncode, 1, d.out)
+        self.assertIn("independent review is not optional", d.out)
+
+    def test_a_malformed_on_anomaly_list_does_not_hide_other_findings(self):
+        proj = self.opted_in()
+        self.edit(proj, "then: spec", "then: [a]")
+        self.edit(proj, "    role: ux-designer", "    role: wizard")
+        problems = self.assert_one_problem(proj, "on_anomaly must be")
+        self.assertTrue(any("unknown role 'wizard'" in x for x in problems), problems)
+        self.assertFalse(any("TypeError" in x for x in problems), problems)
+
+    def test_custom_roles_count_as_known_roles(self):
+        proj = self.opted_in()
+        self.edit(proj, "    role: ux-designer", "    role: house-designer")
+        self.assert_one_problem(proj, "unknown role 'house-designer'")
+        roles = proj / ".autocraft" / "custom" / "roles"
+        roles.mkdir(parents=True, exist_ok=True)
+        (roles / "house-designer.md").write_text("---\nid: house-designer\ntitle: House designer\ncategory: design\nabilities: [read]\ndescription: x\n---\nDo it.\n")
+        problems, _, _ = self.lint(proj)
+        self.assertEqual([x for x in problems if "house-designer" in x], [])
+        d = cli(proj, "doctor", ".")
+        self.assertNotIn("Traceback", d.out + d.err)
+        self.assertNotIn("unknown role 'house-designer'", d.out)
+
+    def test_the_meta_only_setup_team_does_not_crash_the_blueprint_check(self):
+        proj = new_repo(self.tmp)
+        cli(proj, "init", ".", "--tool", "claude-code", "--team", "setup", check=True)
+        cli(proj, "blueprint", "init", ".", check=True)
+        d = cli(proj, "doctor", ".")
+        self.assertEqual(d.returncode, 0, d.out + d.err)
+        self.assertNotIn("Traceback", d.out + d.err)
+        self.assertIn("'build': role 'builder' is not in your team", d.out)  # nobody owns the build stage: a warning, not a failure
+        self.assertIn("blueprint: OK", cli(proj, "blueprint", "check", ".").out)
+        # a roster that cannot be resolved (here a bogus roles_add) falls back to an empty team instead of exiting
+        cfg = proj / ".autocraft" / "config.yml"
+        cfg.write_text(cfg.read_text().replace("roles_add: []", "roles_add: [no-such-role]"))
+        problems, warnings, found = self.lint(proj)
+        self.assertTrue(found)
+        self.assertEqual(problems, [])
+        self.assertTrue(any("nobody owns it" in w for w in warnings), warnings)
+
+    def test_an_unreadable_deeply_nested_file_says_so(self):
+        proj = self.opted_in()
+        ns = runpy.run_path(CLI, run_name="autocraft_blueprint_deep")
+        deep = "".join(" " * i + "k:\n" for i in range(40)) + " " * 40 + "v: 1\n"
+        with self.assertRaises(ns["BlueprintError"]) as cm:
+            ns["parse_mini_yaml"](deep)
+        self.assertIn("nested more than 20 levels", str(cm.exception))
+        (proj / self.BP).write_text(deep)
+        d = cli(proj, "doctor", ".")
+        self.assertEqual(d.returncode, 1)
+        self.assertIn("nested more than 20 levels", d.out)
+        # and if Python's own recursion limit is hit first, it is reported as nesting, not as an unreadable file
+        def boom(text):
+            raise RecursionError()
+        with unittest.mock.patch.dict(ns["blueprint_findings"].__globals__, {"parse_mini_yaml": boom}):
+            problems, _, found = ns["blueprint_findings"](proj)
+        self.assertTrue(found)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("nested too deeply", problems[0])
+        self.assertNotIn("could not read", problems[0])
+
+    def test_parser_rejects_what_it_would_otherwise_guess(self):
+        ns = runpy.run_path(CLI, run_name="autocraft_blueprint_strict")
+        parse, err = ns["parse_mini_yaml"], ns["BlueprintError"]
+        cases = [
+            ("a: { x: 1 y: 2 }\n", "contains a colon"),
+            ("a: [a,,b]\n", "empty item"),
+            ("a: [,]\n", "empty item"),
+            ("a: { x: 1, , y: 2 }\n", "empty item"),
+            ("a: &x 1\n", "anchors"),
+            ("a: *x\n", "anchors"),
+            ("a: !tag x\n", "tags"),
+            ("a: [&x 1]\n", "anchors"),
+            ("a: |\n  text\n", "block text"),
+            ("a: >\n  text\n", "block text"),
+            ("a: - x\n", "same line as its key"),
+            ("a: b: c\n", "contains a colon"),
+            ("a:\n- x\n", "indent list items under their key"),
+            ("a:\n  next:\n  - { to: x }\n", "indent list items under their key"),
+            ("---\na: 1\n", "document markers"),
+            ("a: 1\n...\n", "document markers"),
+            ("a: { x: 1, x: 2 }\n", "duplicate key 'x'"),
+        ]
+        for text, frag in cases:
+            with self.subTest(text=text):
+                with self.assertRaises(err) as cm:
+                    parse(text)
+                self.assertIn(frag, str(cm.exception))
+                self.assertRegex(str(cm.exception), r"^line \d+: ")
+        # things that must keep working
+        self.assertEqual(parse("a: [x, y,]\nb: { p: 1, }\nc: 'q: r'\nd: http://example.com/x\ne: 'a, b'\n"),
+                         {"a": ["x", "y"], "b": {"p": 1}, "c": "q: r", "d": "http://example.com/x", "e": "a, b"})
+        self.assertEqual(parse("a: '*.md'\nb: \"&x\"\nc: [docs/*.md]\n"), {"a": "*.md", "b": "&x", "c": ["docs/*.md"]})
+
+    def test_next_when_is_a_note_and_is_not_evaluated(self):
+        proj = self.opted_in()
+        self.edit(proj, "      - { to: ux-design }", "      - { to: ux-design, when: \"spec approved\" }")
+        self.assertEqual(self.lint(proj)[0], [])
+
+    def test_optional_must_be_a_real_boolean_through_doctor(self):
+        proj = self.opted_in()
+        self.edit(proj, "    role: ux-designer\n    optional: true", "    role: ux-designer\n    optional: no")
+        d, probs = self.problems(proj)
+        self.assertEqual(d.returncode, 1, d.out)
+        self.assertTrue(any("optional must be true or false" in x for x in probs), d.out)
 
 
 if __name__ == "__main__":

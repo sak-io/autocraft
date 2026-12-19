@@ -28,6 +28,7 @@ This list comes from reading the protocol, roles, CLI and templates in this repo
 | Definition of Ready / Done | Clear acceptance criteria before building; tests, green CI, reviewer approval, pre-release check and human merge before done ([protocol §7](../protocol.md)). | Instructed |
 | Parallelism cap | `max_parallel_developers`; only independent tasks, each in its own worktree ([protocol §8](../protocol.md)). | Instructed |
 | Team sanity check | `autocraft doctor` reports a team with no independent reviewer or no builder, unknown archetypes, capabilities or tools, missing source documents and missing or drifted generated files. | Enforced by script |
+| Workflow sanity check (opt-in) | If you opt in with `autocraft blueprint init`, `autocraft doctor` checks `.autocraft/blueprint.yaml`: release is human-only, nothing reaches the end without it, a builder stage is reviewed by a reviewer role and not by itself, review loops escalate and stay within `max_review_rounds`, the protocol's gates are kept, and the PR labels match ([blueprint](blueprint.md)). | Enforced by script (only for projects that opt in) |
 | Big-diff reviewability | `autocraft review-map` (no model tokens) classifies a diff and recommends a reviewer's guide; the guide must say what has **not** been independently verified and `--verify-guide` checks its `path:line` references ([reviewing large PRs](reviewing-large-prs.md)). | Script plus instruction |
 
 ### Safety and security

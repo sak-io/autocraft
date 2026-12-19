@@ -12,7 +12,11 @@ One tool-neutral definition of roles, teams, workflows, archetypes and capabilit
     autocraft add-tool|remove-tool ID    edit the tool list
     autocraft new-role ID                scaffold a custom role in .autocraft/custom/roles/
     autocraft github [DIR] --lang L      add CI, security scanning and GitHub templates
-    autocraft doctor [DIR]               check the setup
+    autocraft pointer [DIR]              write a small CLAUDE.md pointer so an AI session can kick the project off
+    autocraft board init|run [DIR]       agent-agnostic task board
+    autocraft doctor [DIR]               check the setup (and the workflow blueprint, if you opted in)
+    autocraft metrics [DIR]              intent-to-spec time, rework, merge stats and rule corrections, from git
+    autocraft blueprint init|check [DIR] opt in to a checkable description of the workflow (.autocraft/blueprint.yaml)
     autocraft review-map [DIR]           what is in this diff? product vs tests vs generated (no model tokens)
 
 Standard library only (Python 3.8+).
@@ -2254,6 +2258,441 @@ def compute_metrics(proj):
     return out
 
 
+# ----------------------------------------------------------------------------- workflow blueprint (opt-in)
+BLUEPRINT_SCHEMA = "autocraft-blueprint/v0"
+BLUEPRINT_FILE = Path(".autocraft") / "blueprint.yaml"
+BUILDER_ROLES = ("developer", "backend-developer", "frontend-developer", "mobile-developer", "data-engineer", "ml-engineer",
+                 "ai-engineer", "devops-engineer", "embedded-engineer", "game-developer")
+REVIEWER_ROLES = ("pr-reviewer", "qa-engineer")
+ROLE_ALIASES = {"builder": BUILDER_ROLES, "reviewer": REVIEWER_ROLES}
+# gates the protocol requires (docs/protocol.md section 6); a blueprint may add gates, never drop these
+BLUEPRINT_MIN_GATES = {"spec": (1,), "architecture": (1, 2), "onboarding": (1,)}
+ROLE_GATE = {"requirements-analyst": "spec", "architect": "architecture", "repo-onboarder": "onboarding"}  # a stage cannot dodge its gate by being renamed
+RELEASE_KEYS = {"actor", "exit", "next", "labels"}  # the human release stage takes nothing that could skip or delegate it
+BP_MAX_DEPTH = 20  # nesting limit for blocks and for inline { } / [ ]
+BP_TOP_KEYS = {"schema", "name", "start", "stages"}
+BP_STAGE_KEYS = {"role", "actor", "optional", "reads", "writes", "exit", "gate", "review", "next", "labels", "on_anomaly", "end"}
+
+
+class BlueprintError(ValueError):
+    pass
+
+
+def _mini_comment(line):
+    """cut a trailing # comment (outside quotes, after whitespace)"""
+    q = None
+    for i, ch in enumerate(line):
+        if q:
+            if ch == q:
+                q = None
+        elif ch in "'\"" and (i == 0 or line[i - 1] in " \t[{,:"):
+            q = ch
+        elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i]
+    return line
+
+
+def _mini_scalar(tok):
+    tok = tok.strip()
+    if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in "'\"":
+        return tok[1:-1]
+    if tok in ("true", "True"):
+        return True
+    if tok in ("false", "False"):
+        return False
+    if tok in ("null", "~", ""):
+        return None
+    if re.fullmatch(r"-?\d+", tok):
+        return int(tok)
+    return tok
+
+
+def _mini_flow(s, pos=0, depth=0):
+    """parse one inline value ({...}, [...] or a scalar) starting at pos -> (value, next_pos)"""
+    n = len(s)
+    if depth > BP_MAX_DEPTH:
+        raise BlueprintError(f"nested more than {BP_MAX_DEPTH} levels deep")
+    while pos < n and s[pos] == " ":
+        pos += 1
+    if pos >= n:
+        raise BlueprintError("value expected")
+    c = s[pos]
+    if c in "[{":
+        close = "]" if c == "[" else "}"
+        pos += 1
+        items = []
+        while True:
+            while pos < n and s[pos] == " ":
+                pos += 1
+            if pos >= n:
+                raise BlueprintError(f"missing '{close}'")
+            if s[pos] == close:
+                pos += 1
+                break
+            if s[pos] == ",":
+                raise BlueprintError("an empty item between commas")
+            if c == "{":
+                m = re.compile(r"([A-Za-z0-9_][A-Za-z0-9_.\-]*)\s*:\s*").match(s, pos)
+                if not m:
+                    raise BlueprintError("expected 'key:' inside { }")
+                val, pos = _mini_flow(s, m.end(), depth + 1)
+                items.append((m.group(1), val))
+            else:
+                val, pos = _mini_flow(s, pos, depth + 1)
+                items.append(val)
+            while pos < n and s[pos] == " ":
+                pos += 1
+            if pos < n and s[pos] == ",":
+                pos += 1
+            elif pos < n and s[pos] != close:
+                raise BlueprintError(f"unexpected '{s[pos]}'")
+        if c == "{":
+            out = {}
+            for k, v in items:
+                if k in out:
+                    raise BlueprintError(f"duplicate key '{k}'")
+                out[k] = v
+            return out, pos
+        return items, pos
+    if c in "'\"":
+        end = s.find(c, pos + 1)
+        if end < 0:
+            raise BlueprintError("unterminated quote")
+        return s[pos + 1:end], end + 1
+    start = pos
+    while pos < n and s[pos] not in ",]}":
+        pos += 1
+    raw = s[start:pos].strip()
+    if raw[:1] in ("&", "*", "!"):
+        raise BlueprintError(f"'{raw}': YAML anchors, aliases and tags ({raw[0]}) are not supported; write the value out in full (quote text that starts with {raw[0]})")
+    if raw[:1] in ("|", ">"):
+        raise BlueprintError(f"'{raw[:1]}' block text is not supported; write the text on one line in quotes")
+    if raw.startswith("- ") or raw == "-":
+        raise BlueprintError("a list cannot start on the same line as its key; put each '- item' on its own line, indented under the key (or write [a, b])")
+    if ": " in raw or raw.endswith(":"):
+        raise BlueprintError(f"'{raw}' contains a colon, so it is ambiguous (a missing comma, or text that needs quotes)")
+    return _mini_scalar(raw), pos
+
+
+def _mini_value(text, lineno):
+    try:
+        val, pos = _mini_flow(text.strip())
+        if text.strip()[pos:].strip():
+            raise BlueprintError(f"unexpected text after value: {text.strip()[pos:].strip()}")
+        return val
+    except BlueprintError as e:
+        raise BlueprintError(f"line {lineno}: {e}")
+
+
+def parse_mini_yaml(text):
+    """A deliberately small YAML subset for blueprints (stdlib only): comments, block mappings, `- ` lists, and inline { } / [ ] values.
+    Unsupported YAML (anchors, tags, block text, document markers, block mappings inside list items, lists at the same indent as their key)
+    raises BlueprintError with the line number. A few odd inputs may still be read in a way the author did not intend, so `doctor` checks the result."""
+    rows = []
+    text = text.lstrip("\ufeff")
+    for no, raw in enumerate(text.splitlines(), 1):
+        line = _mini_comment(raw).rstrip()
+        if not line.strip():
+            continue
+        if line.strip() in ("---", "...") or line.startswith(("--- ", "... ")):
+            raise BlueprintError(f"line {no}: YAML document markers (--- and ...) are not supported; delete the line")
+        if "\t" in line[: len(line) - len(line.lstrip())]:
+            raise BlueprintError(f"line {no}: tabs are not allowed for indentation")
+        rows.append((len(line) - len(line.lstrip(" ")), line.strip(), no))
+    if not rows:
+        raise BlueprintError("the file is empty")
+    key_re = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.\-]*):(?:\s+(.*))?$")
+
+    def block(i, indent, depth=0):
+        if depth > BP_MAX_DEPTH:
+            raise BlueprintError(f"line {rows[i][2]}: nested more than {BP_MAX_DEPTH} levels deep")
+        if rows[i][1].startswith("- ") or rows[i][1] == "-":
+            out = []
+            while i < len(rows) and rows[i][0] == indent and (rows[i][1].startswith("- ") or rows[i][1] == "-"):
+                body = rows[i][1][1:].strip()
+                if not body:
+                    raise BlueprintError(f"line {rows[i][2]}: an empty list item")
+                if re.match(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]*:(\s|$)", body):
+                    raise BlueprintError(f"line {rows[i][2]}: a list item cannot be a block mapping; write it inline, like {{ to: stage }}")
+                out.append(_mini_value(body, rows[i][2]))
+                i += 1
+            return out, i
+        out = {}
+        while i < len(rows) and rows[i][0] == indent:
+            _, content, no = rows[i]
+            m = key_re.match(content)
+            if not m and (content.startswith("- ") or content == "-"):
+                raise BlueprintError(f"line {no}: indent list items under their key (a '- ' line must be indented further than the key above it)")
+            if not m:
+                raise BlueprintError(f"line {no}: expected 'key: value' (quote text that contains a colon)")
+            k, v = m.group(1), m.group(2)
+            if k in out:
+                raise BlueprintError(f"line {no}: duplicate key '{k}'")
+            i += 1
+            if v is None or not v.strip():
+                if i < len(rows) and rows[i][0] > indent:
+                    out[k], i = block(i, rows[i][0], depth + 1)
+                else:
+                    out[k] = None
+            else:
+                out[k] = _mini_value(v, no)
+        if i < len(rows) and rows[i][0] > indent:
+            raise BlueprintError(f"line {rows[i][2]}: unexpected indentation")
+        return out, i
+
+    val, i = block(0, rows[0][0])
+    if i < len(rows):
+        raise BlueprintError(f"line {rows[i][2]}: unexpected indentation or content")
+    return val
+
+
+def lint_blueprint(bp, cfg, roster_ids, known_roles, protocol_labels):
+    """Check a parsed blueprint. Returns (problems, warnings). The hard rules: human-only release, nothing reaches the end without it,
+    review loops escalate and never exceed max_review_rounds, required gates stay, every stage connects."""
+    problems, warnings = [], []
+    if not isinstance(bp, dict):
+        return ["blueprint: the top level must be a mapping"], warnings
+    for k in bp:
+        if k not in BP_TOP_KEYS:
+            problems.append(f"blueprint: unknown top-level key '{k}'")
+    if bp.get("schema") != BLUEPRINT_SCHEMA:
+        problems.append(f"blueprint: schema must be '{BLUEPRINT_SCHEMA}' (found {bp.get('schema')!r})")
+    stages = bp.get("stages")
+    if not isinstance(stages, dict) or not stages:
+        return problems + ["blueprint: 'stages' must be a non-empty mapping"], warnings
+    start = bp.get("start")
+    if not isinstance(start, str) or start not in stages:
+        problems.append(f"blueprint: start '{start}' is not a stage")
+    try:
+        cfg_rounds = int(str(cfg.get("max_review_rounds", 3)))
+    except ValueError:
+        cfg_rounds = 3
+        warnings.append("blueprint: max_review_rounds in config.yml is not a whole number; assuming 3")
+    edges, nexts, ends, declared_labels = {}, {}, [], set()
+
+    def role_ok(r):
+        return isinstance(r, str) and (r in ROLE_ALIASES or r in known_roles)
+
+    def role_present(r):
+        return any(x in roster_ids for x in ROLE_ALIASES.get(r, (r,)))
+
+    for name, st in stages.items():
+        w = f"blueprint stage '{name}'"
+        if not isinstance(st, dict):
+            problems.append(f"{w}: must be a mapping")
+            continue
+        for k in st:
+            if k not in BP_STAGE_KEYS:
+                problems.append(f"{w}: unknown key '{k}'")
+        role, actor = st.get("role"), st.get("actor")
+        if "optional" in st and not isinstance(st["optional"], bool):
+            problems.append(f"{w}: optional must be true or false (found {st['optional']!r}); words like yes/no are not booleans here")
+        if (role is None) == (actor is None):
+            problems.append(f"{w}: set exactly one of role or actor")
+        if actor is not None and actor != "human":
+            problems.append(f"{w}: actor can only be 'human'")
+        if role is not None:
+            if not role_ok(role):
+                problems.append(f"{w}: unknown role '{role}' (see `autocraft list roles`; aliases: {', '.join(ROLE_ALIASES)})")
+            elif not role_present(role) and st.get("optional") is not True and actor is None:
+                warnings.append(f"{w}: role '{role}' is not in your team and the stage is not optional, so nobody owns it")
+        rv = st.get("review")
+        is_builder = isinstance(role, str) and (role == "builder" or role in BUILDER_ROLES)
+        if is_builder and not isinstance(rv, dict):
+            problems.append(f"{w}: a stage done by a builder needs a review (review: {{ by: reviewer, max_rounds: config, on_exceed: needs-human }})")
+        elif is_builder and rv.get("by") not in ("reviewer",) + REVIEWER_ROLES:
+            problems.append(f"{w}: the review of a builder stage needs review.by set to a reviewer role ({', '.join(('reviewer',) + REVIEWER_ROLES)}), not the builder itself or another builder (found {rv.get('by')!r}); independent review is not optional")
+        if rv is not None:
+            if not isinstance(rv, dict):
+                problems.append(f"{w}: review must be a mapping")
+            else:
+                for k in rv:
+                    if k not in ("by", "max_rounds", "on_exceed"):
+                        problems.append(f"{w}: unknown review key '{k}'")
+                if rv.get("by") is not None and not role_ok(rv.get("by")):
+                    problems.append(f"{w}: review.by '{rv.get('by')}' is not a known role")
+                mr = rv.get("max_rounds")
+                if mr == "config":
+                    pass
+                elif isinstance(mr, int) and not isinstance(mr, bool) and mr >= 1:
+                    if mr > cfg_rounds:
+                        problems.append(f"{w}: review.max_rounds {mr} is more than max_review_rounds ({cfg_rounds}) in config.yml; a blueprint can tighten, not loosen")
+                else:
+                    problems.append(f"{w}: review.max_rounds must be a number >= 1 or 'config'")
+                if rv.get("on_exceed") != "needs-human":
+                    problems.append(f"{w}: review.on_exceed must be 'needs-human' (review loops escalate to a human)")
+        levels = None
+        g = st.get("gate")
+        if g is not None:
+            if not isinstance(g, dict) or set(g) - {"human"}:
+                problems.append(f"{w}: gate can only hold 'human'")
+            else:
+                h = g.get("human")
+                if h is True:
+                    levels = (1, 2, 3)
+                elif isinstance(h, dict):
+                    when = h.get("when", {})
+                    lv = when.get("autonomy_level") if isinstance(when, dict) else None
+                    if isinstance(lv, list) and lv and all(isinstance(x, int) and not isinstance(x, bool) and x in (1, 2, 3) for x in lv) and set(when) == {"autonomy_level"}:
+                        levels = tuple(sorted(set(lv)))
+                    else:
+                        problems.append(f"{w}: gate.human.when must be {{ autonomy_level: [1, 2, 3 values] }}")
+                else:
+                    problems.append(f"{w}: gate.human must be true or a 'when' mapping")
+        need = BLUEPRINT_MIN_GATES.get(name)
+        if need is None and isinstance(role, str):
+            need = BLUEPRINT_MIN_GATES.get(ROLE_GATE.get(role))
+        if need and (levels is None or not set(need) <= set(levels)):
+            problems.append(f"{w}: the protocol needs a human gate at autonomy level(s) {list(need)} (docs/protocol.md section 6); this blueprint weakens it")
+        targets, next_only = [], []
+        nx = st.get("next")
+        if nx is not None:
+            if not isinstance(nx, list):
+                problems.append(f"{w}: next must be a list of {{ to: stage }}")
+            else:
+                for item in nx:
+                    if not isinstance(item, dict) or not isinstance(item.get("to"), str) or set(item) - {"to", "when"} or not isinstance(item.get("when", ""), str):
+                        problems.append(f"{w}: each next entry must look like {{ to: stage }} (an optional 'when' must be text; it is a note and is not evaluated)")
+                    elif item["to"] not in stages:
+                        problems.append(f"{w}: next points at unknown stage '{item['to']}'")
+                    else:
+                        targets.append(item["to"])
+                        next_only.append(item["to"])
+        oa = st.get("on_anomaly")
+        if oa is not None:
+            if not isinstance(oa, dict) or set(oa) - {"write", "then"} or not isinstance(oa.get("then"), str) or oa["then"] not in stages:
+                problems.append(f"{w}: on_anomaly must be {{ write: path, then: existing stage }}")
+            else:
+                targets.append(oa["then"])
+        if "end" in st and not isinstance(st["end"], bool):
+            problems.append(f"{w}: end must be true or false")
+        if st.get("end") is True:
+            ends.append(name)
+        elif not targets:
+            problems.append(f"{w}: dead end: add next, or mark the final stage with end: true")
+        edges[name] = targets
+        nexts[name] = next_only
+        lb = st.get("labels")
+        if lb is not None:
+            if not isinstance(lb, list):
+                problems.append(f"{w}: labels must be a list")
+            else:
+                for x in lb:
+                    if not isinstance(x, str):
+                        problems.append(f"{w}: every label must be text")
+                        continue
+                    declared_labels.add(x)
+                    if protocol_labels is not None and x not in protocol_labels:
+                        problems.append(f"{w}: label '{x}' is not in the protocol's PR state machine (docs/protocol.md section 4)")
+    rel = stages.get("release")
+    if not isinstance(rel, dict):
+        problems.append("blueprint: there must be a 'release' stage, and it must be done by a human")
+    else:
+        if rel.get("actor") != "human" or "role" in rel:
+            problems.append("blueprint stage 'release': must be actor: human with no role (agents never merge or release)")
+        extra = sorted(set(rel) - RELEASE_KEYS)
+        if extra:
+            problems.append(f"blueprint stage 'release': {', '.join(extra)} not allowed (the human release stage cannot be optional, reviewed or delegated; it takes only actor, exit, next, labels)")
+        if start == "release":
+            problems.append("blueprint: start cannot be 'release'; the work has to happen before the human release")
+    for req in BLUEPRINT_MIN_GATES:
+        if req not in stages:
+            problems.append(f"blueprint: stage '{req}' is required because the protocol puts a human gate on it (mark it optional: true if your team has no such role)")
+    seen = set()
+
+    def walk(src, skip=None, graph=None):
+        graph = edges if graph is None else graph
+        todo, out = [src], set()
+        while todo:
+            x = todo.pop()
+            if x in out or x == skip or x not in graph:
+                continue
+            out.add(x)
+            todo += graph[x]
+        return out
+    if start in stages:
+        seen = walk(start)
+        for name in stages:
+            if name not in seen:
+                problems.append(f"blueprint stage '{name}': not reachable from start '{start}'")
+        if "release" in stages and "release" not in seen:
+            problems.append("blueprint: the release stage is not reachable from start")
+        for e in ends:
+            if e in walk(start, skip="release"):
+                problems.append(f"blueprint: stage '{e}' can be reached without passing the human release stage")
+        if not ends:
+            problems.append("blueprint: no stage is marked end: true")
+        after_release = walk("release", graph=nexts) if "release" in stages else set()  # what comes after the human release; incident loop-backs do not count
+        for name in stages:
+            if name in seen and name not in after_release and "release" not in walk(name):
+                problems.append(f"blueprint stage '{name}': cannot lead to the release stage (a loop with no way out)")
+    if protocol_labels is not None and declared_labels:
+        missing = sorted(protocol_labels - declared_labels)
+        if missing:
+            warnings.append(f"blueprint: the protocol's PR labels {', '.join(missing)} belong to no stage (the label chain in docs/protocol.md is hand-written; keep them in step)")
+    return problems, warnings
+
+
+def blueprint_findings(proj):
+    """(problems, warnings, found) for .autocraft/blueprint.yaml; found is False when the project has not opted in"""
+    path = proj / BLUEPRINT_FILE
+    if not path.exists():
+        return [], [], False
+    rel = str(BLUEPRINT_FILE)
+    try:
+        bp = parse_mini_yaml(path.read_text(errors="replace"))
+    except BlueprintError as e:
+        return [f"{rel}: {e}"], [], True
+    except RecursionError:
+        return [f"{rel}: nested too deeply to read; flatten the structure"], [], True
+    except OSError as e:
+        return [f"{rel}: could not read it ({type(e).__name__})"], [], True
+    cfg = read_config(proj)
+    cfg["_proj"] = str(proj)
+    try:
+        roster, _, _ = resolve_roster(cfg, proj)
+    except SystemExit:
+        roster = []
+    known = set(load_dir("roles"))
+    custom = proj / ".autocraft" / "custom" / "roles"
+    known |= {f.stem for f in custom.glob("*.md")} if custom.is_dir() else set()
+    known |= {r["id"] for r in roster}
+    pm = proj / ".autocraft" / "protocol.md"
+    labels = set(re.findall(r"agent:[a-z]+(?:-[a-z]+)*", pm.read_text(errors="replace"))) if pm.exists() else None
+    try:
+        problems, warnings = lint_blueprint(bp, cfg, {r["id"] for r in roster}, known, labels)
+    except RecursionError:
+        return [f"{rel}: nested too deeply to check; flatten the structure"], [], True
+    except (TypeError, AttributeError, KeyError, ValueError) as e:  # a malformed shape must be a finding, never a traceback
+        return [f"{rel}: the structure is not valid ({type(e).__name__}); compare it with templates/blueprint/blueprint.yaml"], [], True
+    return [f"{rel}: {p}" for p in problems], [f"{rel}: {w}" for w in warnings], True
+
+
+def cmd_blueprint(a):
+    proj = Path(a.dir).resolve()
+    if not config_path(proj).exists():
+        raise SystemExit("not an autocraft project: no .autocraft/config.yml")
+    dst = proj / BLUEPRINT_FILE
+    if a.action == "init":
+        if dst.exists():
+            print(f"{BLUEPRINT_FILE} already exists - left unchanged (it is yours to edit; delete it to start again)")
+            return
+        shutil.copy2(FW / "templates" / "blueprint" / "blueprint.yaml", dst)
+        print(f"wrote {BLUEPRINT_FILE} (the default workflow). Edit it, then run: autocraft doctor")
+        print("It is yours: sync never overwrites it. docs/protocol.md stays the policy; the blueprint can tighten it, never loosen it.")
+        return
+    problems, warnings, found = blueprint_findings(proj)
+    if not found:
+        raise SystemExit(f"no {BLUEPRINT_FILE}: run `autocraft blueprint init` to opt in")
+    for w in warnings:
+        print(f"warning: {w}")
+    for p in problems:
+        print(f"PROBLEM: {p}")
+    if not problems:
+        print("blueprint: OK")
+    sys.exit(1 if problems else 0)
+
+
 def cmd_metrics(a):
     proj = Path(a.dir).resolve()
     if not _git(proj, "rev-parse", "--git-dir"):
@@ -2298,8 +2737,7 @@ def cmd_doctor(a):
             pass
         elif "pr-reviewer" not in ids and "qa-engineer" not in ids:
             problems.append("no independent reviewer in the team (pr-reviewer or qa-engineer) - risky")
-        if not meta_only and not any(r["id"] in ("developer", "backend-developer", "frontend-developer", "mobile-developer", "data-engineer", "ml-engineer",
-                               "ai-engineer", "devops-engineer", "embedded-engineer", "game-developer") for r in roster):
+        if not meta_only and not any(r["id"] in BUILDER_ROLES for r in roster):
             problems.append("no builder role in the team")
         if not cfg.get("human_owner") and not meta_only:
             notes.append("human_owner is not set: use `autocraft init . --owner <github-handle>` so release-ready notifications and CODEOWNERS know who you are")
@@ -2323,6 +2761,9 @@ def cmd_doctor(a):
         lint_problems, lint_warnings = lint_artifacts(proj)
         problems += lint_problems
         warnings += lint_warnings
+        bp_problems, bp_warnings, _ = blueprint_findings(proj)
+        problems += bp_problems
+        warnings += bp_warnings
         if markers_enabled(cfg):
             want, have = expected_generated_globs(proj, cfg), read_ga_block(proj)
             if have is None:
@@ -2380,6 +2821,8 @@ def main():
     p = sp.add_parser("github"); p.add_argument("dir", nargs="?", default="."); p.add_argument("--lang", required=True, choices=list(LANGS)); p.set_defaults(f=cmd_github)
     p = sp.add_parser("metrics", help="intent-to-spec time, requirements rework, merge stats and rule corrections, from git history")
     p.add_argument("dir", nargs="?", default="."); p.add_argument("--json", action="store_true"); p.set_defaults(f=cmd_metrics)
+    p = sp.add_parser("blueprint", help="opt in to the workflow blueprint: `blueprint init` writes .autocraft/blueprint.yaml; `blueprint check` lints it (doctor does too)")
+    p.add_argument("action", choices=["init", "check"]); p.add_argument("dir", nargs="?", default="."); p.set_defaults(f=cmd_blueprint)
     p = sp.add_parser("doctor"); p.add_argument("dir", nargs="?", default="."); p.set_defaults(f=cmd_doctor)
     p = sp.add_parser("review-map", formatter_class=argparse.RawDescriptionHelpFormatter, help="what is in this diff? product vs tests vs generated (deterministic, no model tokens)",
                       description=REVIEW_MAP_HELP)
